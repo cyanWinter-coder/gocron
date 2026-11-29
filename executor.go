@@ -60,6 +60,9 @@ type executor struct {
 	scheduler *scheduler
 	// channel to send job timing updates back to the scheduler
 	jobTimingUpdateCh chan jobTimingUpdate
+	// tracks in-flight runs so every dispatched run can be followed by
+	// its run_id from queue to terminal event (shared with scheduler).
+	runs *runDiagnostics
 }
 
 type jobTimingUpdate struct {
@@ -82,6 +85,12 @@ type jobOutCompleted struct {
 type jobIn struct {
 	id            uuid.UUID
 	shouldSendOut bool
+	// runID is the diagnostics identifier for this dispatch. It is set
+	// by the scheduler when the run is queued and travels with the jobIn
+	// through every runner and queue so all events for one run share it.
+	// It is empty for dispatches created outside the scheduler (tests,
+	// direct executor use), in which case diagnostic events are skipped.
+	runID runID
 }
 
 type singletonRunner struct {
@@ -104,7 +113,7 @@ type limitModeConfig struct {
 }
 
 func (e *executor) start() {
-	e.logger.Debug("gocron: executor started")
+	safeLog(e.logger, LogLevelDebug, "gocron: executor started")
 
 	// creating the executor's context here as the executor
 	// is the only goroutine that should access this context
@@ -185,6 +194,7 @@ func (e *executor) start() {
 									e.scheduler.notifyConcurrencyLimitReached("limit", e.scheduler.jobFromInternalJob(*job))
 								}
 							}
+							e.skipRun(jIn, "limit_reschedule", nil)
 							e.sendOutForRescheduling(&jIn)
 							e.sendOutForNextRunUpdate(&jIn)
 						}
@@ -209,6 +219,7 @@ func (e *executor) start() {
 					j := requestJobCtx(ctx, jIn.id, e.jobOutRequest)
 					if j == nil {
 						// safety check as it'd be strange bug if this occurred
+						e.skipRun(jIn, "job_unavailable", nil)
 						return
 					}
 					if j.singletonMode {
@@ -242,6 +253,7 @@ func (e *executor) start() {
 								// runner is busy, reschedule the work for later
 								// which means we just skip it here and do nothing
 								e.incrementJobCounter(*j, SingletonRescheduled)
+								e.skipRun(jIn, "singleton_reschedule", nil)
 								e.sendOutForRescheduling(&jIn)
 								e.sendOutForNextRunUpdate(&jIn)
 								// Notify concurrency limit reached if monitor is configured
@@ -318,13 +330,18 @@ func (e *executor) sendOutForNextRunUpdate(jIn *jobIn) {
 //     slot rather than being dropped. See the LimitModeWait doc
 //     warning about queue growth.
 func (e *executor) limitModeRunner(name string, in chan jobIn, wg *waitGroupWithMutex, limitMode LimitMode, rescheduleLimiter chan struct{}) {
-	e.logger.Debug("gocron: limitModeRunner starting", "name", name)
+	safeLog(e.logger, LogLevelDebug, "gocron: limitModeRunner starting", "name", name)
 	for {
 		select {
 		case jIn := <-in:
 			select {
 			case <-e.ctx.Done():
-				e.logger.Debug("gocron: limitModeRunner shutting down", "name", name)
+				// The entry pulled out of the queue is not going to run,
+				// and neither will anything left behind in the buffer.
+				// Retire it here; the executor's stop summary accounts
+				// for the rest once the drain finishes.
+				e.skipRun(jIn, "executor_stopping", nil)
+				safeLog(e.logger, LogLevelDebug, "gocron: limitModeRunner shutting down", "name", name)
 				wg.Done()
 				return
 			default:
@@ -341,6 +358,7 @@ func (e *executor) limitModeRunner(name string, in chan jobIn, wg *waitGroupWith
 						// this job is already running, so don't run it
 						// but instead reschedule it
 						e.limitMode.singletonJobsMu.Unlock()
+						e.skipRun(jIn, "limit_singleton_reschedule", nil)
 						if jIn.shouldSendOut {
 							select {
 							case <-e.ctx.Done():
@@ -374,7 +392,7 @@ func (e *executor) limitModeRunner(name string, in chan jobIn, wg *waitGroupWith
 				<-rescheduleLimiter
 			}
 		case <-e.ctx.Done():
-			e.logger.Debug("limitModeRunner shutting down", "name", name)
+			safeLog(e.logger, LogLevelDebug, "limitModeRunner shutting down", "name", name)
 			wg.Done()
 			return
 		}
@@ -390,13 +408,14 @@ func (e *executor) limitModeRunner(name string, in chan jobIn, wg *waitGroupWith
 // LimitModeWait queues them up to the channel's buffer
 // (defaultSingletonQueueBuffer, see scheduler.go).
 func (e *executor) singletonModeRunner(name string, in chan jobIn, wg *waitGroupWithMutex, limitMode LimitMode, rescheduleLimiter chan struct{}) {
-	e.logger.Debug("gocron: singletonModeRunner starting", "name", name)
+	safeLog(e.logger, LogLevelDebug, "gocron: singletonModeRunner starting", "name", name)
 	for {
 		select {
 		case jIn := <-in:
 			select {
 			case <-e.ctx.Done():
-				e.logger.Debug("gocron: singletonModeRunner shutting down", "name", name)
+				e.skipRun(jIn, "executor_stopping", nil)
+				safeLog(e.logger, LogLevelDebug, "gocron: singletonModeRunner shutting down", "name", name)
 				wg.Done()
 				return
 			default:
@@ -421,7 +440,7 @@ func (e *executor) singletonModeRunner(name string, in chan jobIn, wg *waitGroup
 				<-rescheduleLimiter
 			}
 		case <-e.ctx.Done():
-			e.logger.Debug("singletonModeRunner shutting down", "name", name)
+			safeLog(e.logger, LogLevelDebug, "singletonModeRunner shutting down", "name", name)
 			wg.Done()
 			return
 		}
@@ -430,22 +449,30 @@ func (e *executor) singletonModeRunner(name string, in chan jobIn, wg *waitGroup
 
 func (e *executor) runJob(j internalJob, jIn jobIn) {
 	if j.ctx == nil {
+		// The job was removed between queueing and reaching here. Its
+		// final state is reported by the removal path; retire the run so
+		// a later duplicate cannot append a terminal event.
+		e.runs.terminal(jIn.runID)
 		return
 	}
 	select {
 	case <-e.ctx.Done():
+		e.skipRun(jIn, "executor_stopped", nil)
 		return
 	case <-j.ctx.Done():
+		e.skipRun(jIn, "job_context_canceled", nil)
 		return
 	default:
 	}
 
 	if j.stopTimeReached(e.clock.Now()) {
+		e.skipRun(jIn, "stop_time_reached", nil)
 		return
 	}
 
 	if e.elector != nil {
 		if err := e.elector.IsLeader(j.ctx); err != nil {
+			e.skipRun(jIn, "not_leader", err)
 			e.sendOutForRescheduling(&jIn)
 			e.incrementJobCounter(j, Skip)
 			e.sendOutForNextRunUpdate(&jIn)
@@ -460,6 +487,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 			// in practice. We discard the error to keep listener execution
 			// best-effort. This applies to every listener call in this file.
 			_ = callJobFuncWithParams(j.afterLockError, j.id, j.name, err)
+			e.skipRun(jIn, "job_lock_failed", err)
 			e.sendOutForRescheduling(&jIn)
 			e.incrementJobCounter(j, Skip)
 			e.sendOutForNextRunUpdate(&jIn)
@@ -470,6 +498,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 		lock, err := e.locker.Lock(j.ctx, j.name)
 		if err != nil {
 			_ = callJobFuncWithParams(j.afterLockError, j.id, j.name, err)
+			e.skipRun(jIn, "scheduler_lock_failed", err)
 			e.sendOutForRescheduling(&jIn)
 			e.incrementJobCounter(j, Skip)
 			e.sendOutForNextRunUpdate(&jIn)
@@ -482,6 +511,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 
 	//  Notify job started
 	actualStartTime := e.clock.Now()
+	e.beginRun(jIn, actualStartTime)
 	if e.scheduler != nil && e.scheduler.schedulerMonitor != nil {
 		jobObj := e.scheduler.jobFromInternalJob(j)
 		e.scheduler.notifyJobStarted(jobObj)
@@ -494,6 +524,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 
 	err := callJobFuncWithParams(j.beforeJobRunsSkipIfBeforeFuncErrors, j.id, j.name)
 	if err != nil {
+		e.skipRun(jIn, "before_job_runs_error", err)
 		e.sendOutForRescheduling(&jIn)
 		select {
 		case e.jobsOutCompleted <- jobOutCompleted{id: j.id, skipped: true}:
@@ -537,6 +568,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 		e.incrementJobCounter(j, Fail)
 		endTime := e.clock.Now()
 		e.recordJobTimingWithStatus(startTime, endTime, j, Fail, err)
+		e.finishRun(jIn, Fail, err, endTime)
 		select {
 		case e.jobTimingUpdateCh <- jobTimingUpdate{id: j.id, completedAt: endTime}:
 		case <-e.ctx.Done():
@@ -552,6 +584,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 		e.incrementJobCounter(j, Success)
 		endTime := e.clock.Now()
 		e.recordJobTimingWithStatus(startTime, endTime, j, Success, nil)
+		e.finishRun(jIn, Success, nil, endTime)
 		select {
 		case e.jobTimingUpdateCh <- jobTimingUpdate{id: j.id, completedAt: endTime}:
 		case <-e.ctx.Done():
@@ -587,6 +620,94 @@ func (e *executor) callJobWithRecover(j internalJob) (err error) {
 	return callJobFuncWithParams(j.function, j.parameters...)
 }
 
+// -----------------------------------------------
+// -----------------------------------------------
+// --------- Executor Diagnostics ----------------
+// -----------------------------------------------
+// -----------------------------------------------
+
+// beginRun emits the started event for a dispatched run and marks it as
+// started in the tracker. A run whose start was already recorded (or
+// that was retired before reaching runJob) produces no duplicate event.
+func (e *executor) beginRun(jIn jobIn, at time.Time) {
+	if jIn.runID == "" {
+		return
+	}
+	ref, ok := e.runs.start(jIn.runID)
+	if !ok {
+		return
+	}
+	safeLog(e.logger, LogLevelInfo, "gocron: job started",
+		"event", logEventJobStarted,
+		"run_id", string(ref.id),
+		"job_id", ref.jobID.String(),
+		"job_name", ref.jobName,
+		"started_at", at.Format(time.RFC3339Nano),
+	)
+}
+
+// skipRun emits a skip event and retires the run. A skip is terminal:
+// the invocation will not execute, and rescheduling dispatches a fresh
+// run with a fresh run_id. The cause names the gate that rejected it so
+// a stop trace can tell "busy runner" from "leader elsewhere".
+func (e *executor) skipRun(jIn jobIn, cause string, err error) {
+	if jIn.runID == "" {
+		return
+	}
+	ref, ok := e.runs.terminal(jIn.runID)
+	if !ok {
+		return
+	}
+	args := []any{
+		"event", logEventJobSkipped,
+		"run_id", string(ref.id),
+		"job_id", ref.jobID.String(),
+		"job_name", ref.jobName,
+		"cause", cause,
+	}
+	if err != nil {
+		args = append(args, "err", err.Error())
+	}
+	safeLog(e.logger, LogLevelInfo, "gocron: job skipped", args...)
+}
+
+// finishRun emits the terminal event (completed or failed) for a run
+// that executed. Duplicate callbacks — a second StopJobs, a late task
+// return racing a shutdown, a retried completion — are absorbed by the
+// tracker: only the first terminal transition is logged.
+func (e *executor) finishRun(jIn jobIn, status JobStatus, err error, at time.Time) {
+	if jIn.runID == "" {
+		return
+	}
+	ref, ok := e.runs.terminal(jIn.runID)
+	if !ok {
+		return
+	}
+	if status == Fail {
+		args := []any{
+			"event", logEventJobFailed,
+			"run_id", string(ref.id),
+			"job_id", ref.jobID.String(),
+			"job_name", ref.jobName,
+			"completed_at", at.Format(time.RFC3339Nano),
+			"status", string(status),
+		}
+		if err != nil {
+			args = append(args, "err", err.Error())
+		}
+		safeLog(e.logger, LogLevelWarn, "gocron: job failed", args...)
+		return
+	}
+	safeLog(e.logger, LogLevelInfo, "gocron: job completed",
+		"event", logEventJobCompleted,
+		"run_id", string(ref.id),
+		"job_id", ref.jobID.String(),
+		"job_name", ref.jobName,
+		"completed_at", at.Format(time.RFC3339Nano),
+		"status", string(status),
+	)
+}
+
 func (e *executor) recordJobTiming(start time.Time, end time.Time, j internalJob) {
 	if e.monitor != nil {
 		e.monitor.RecordJobTiming(start, end, j.id, j.name, j.tags)
@@ -607,7 +728,16 @@ func (e *executor) incrementJobCounter(j internalJob, status JobStatus) {
 
 func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGroupWithMutex) {
 	e.stopOnce.Do(func() {
-		e.logger.Debug("gocron: stopping executor")
+		// Runs still waiting in a queue when the executor was told to
+		// stop can never start: the context is cancelled below. Record
+		// them before waiting so the trace can name what was abandoned
+		// and how much of the queue was already drained.
+		pending := e.runs.queued()
+		safeLog(e.logger, LogLevelDebug, "gocron: stopping executor",
+			"event", logEventExecutorStopRequested,
+			"pending_runs", len(pending),
+		)
+
 		// we've been asked to stop. This is either because the scheduler has been told
 		// to stop all jobs or the scheduler has been asked to completely shutdown.
 		//
@@ -626,7 +756,7 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 
 		// wait for standard jobs to complete
 		go func() {
-			e.logger.Debug("gocron: waiting for standard jobs to complete")
+			safeLog(e.logger, LogLevelDebug, "gocron: waiting for standard jobs to complete")
 			go func() {
 				// this is done in a separate goroutine, so we aren't
 				// blocked by the WaitGroup's Wait call in the event
@@ -634,7 +764,7 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 				// This particular goroutine could leak in the event that
 				// some long-running standard job doesn't complete.
 				standardJobsWg.Wait()
-				e.logger.Debug("gocron: standard jobs completed")
+				safeLog(e.logger, LogLevelDebug, "gocron: standard jobs completed")
 				waitForJobs <- struct{}{}
 			}()
 			<-waiterCtx.Done()
@@ -642,10 +772,10 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 
 		// wait for per job singleton limit mode runner jobs to complete
 		go func() {
-			e.logger.Debug("gocron: waiting for singleton jobs to complete")
+			safeLog(e.logger, LogLevelDebug, "gocron: waiting for singleton jobs to complete")
 			go func() {
 				singletonJobsWg.Wait()
-				e.logger.Debug("gocron: singleton jobs completed")
+				safeLog(e.logger, LogLevelDebug, "gocron: singleton jobs completed")
 				waitForSingletons <- struct{}{}
 			}()
 			<-waiterCtx.Done()
@@ -653,10 +783,10 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 
 		// wait for limit mode runners to complete
 		go func() {
-			e.logger.Debug("gocron: waiting for limit mode jobs to complete")
+			safeLog(e.logger, LogLevelDebug, "gocron: waiting for limit mode jobs to complete")
 			go func() {
 				limitModeJobsWg.Wait()
-				e.logger.Debug("gocron: limitMode jobs completed")
+				safeLog(e.logger, LogLevelDebug, "gocron: limitMode jobs completed")
 				waitForLimitMode <- struct{}{}
 			}()
 			<-waiterCtx.Done()
@@ -681,12 +811,40 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 			}
 		}
 		timer.Stop()
+
+		// Anything still queued once the drain has completed (or timed
+		// out) will never execute, because e.cancel() above has retired
+		// the executor context and the runners discard queued entries
+		// when they see it. Report those runs, then let the scheduler's
+		// own stop summary reconcile the counts.
+		abandoned := e.runs.abandonQueued()
+		for _, ref := range abandoned {
+			safeLog(e.logger, LogLevelInfo, "gocron: job canceled before it started",
+				"event", logEventJobCanceled,
+				"run_id", string(ref.id),
+				"job_id", ref.jobID.String(),
+				"job_name", ref.jobName,
+				"stage", "drained",
+			)
+		}
 		if count < 3 {
 			e.done <- ErrStopJobsTimedOut
-			e.logger.Debug("gocron: executor stopped - timed out")
+			safeLog(e.logger, LogLevelDebug, "gocron: executor stopped - timed out",
+				"event", logEventExecutorStopDrained,
+				"pending_runs", len(pending),
+				"canceled_runs", len(abandoned),
+				"timed_out", true,
+				"waited_groups", count,
+			)
 		} else {
 			e.done <- nil
-			e.logger.Debug("gocron: executor stopped")
+			safeLog(e.logger, LogLevelDebug, "gocron: executor stopped",
+				"event", logEventExecutorStopDrained,
+				"pending_runs", len(pending),
+				"canceled_runs", len(abandoned),
+				"timed_out", false,
+				"waited_groups", count,
+			)
 		}
 		waiterCancel()
 

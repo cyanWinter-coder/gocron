@@ -130,12 +130,18 @@ type scheduler struct {
 	// the scheduler's logger
 	logger Logger
 
+	// tracks in-flight job runs so diagnostics can follow one run from
+	// enqueue to its terminal event, and so stop summaries can report
+	// which runs were waiting and never started. Shared with exec.
+	runs *runDiagnostics
+
 	// used to tell the scheduler to start
 	startCh chan struct{}
 	// used to report that the scheduler has started
 	startedCh chan struct{}
-	// each stop request carries its own buffered result channel
-	stopCh chan chan error
+	// each stop request carries its own buffered result channel plus the
+	// source that requested it, for diagnostics only.
+	stopCh chan stopRequest
 	// used to report that the scheduler has shut down
 	shutdownErrCh chan error
 	// used to send all the jobs out when a request is made by the client
@@ -161,6 +167,14 @@ type newJobIn struct {
 	job    internalJob
 }
 
+// stopRequest is a StopJobs/Shutdown request queued for the scheduler
+// goroutine. source is diagnostic only ("StopJobs" or "shutdown"); the
+// scheduling outcome is carried on result exactly as before.
+type stopRequest struct {
+	result chan<- error
+	source string
+}
+
 type jobOutRequest struct {
 	id      uuid.UUID
 	outChan chan internalJob
@@ -183,12 +197,15 @@ type allJobsOutRequest struct {
 func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 	schCtx, cancel := context.WithCancel(context.Background())
 
+	runs := newRunDiagnostics()
+
 	exec := executor{
 		stopCh:           make(chan struct{}),
 		stopTimeout:      time.Second * 10,
 		singletonRunners: nil,
 		logger:           &noOpLogger{},
 		clock:            clockwork.NewRealClock(),
+		runs:             runs,
 
 		jobsIn:                 make(chan jobIn),
 		jobsOutForRescheduling: make(chan uuid.UUID),
@@ -205,13 +222,14 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 		jobs:           make(map[uuid.UUID]internalJob),
 		location:       time.Local,
 		logger:         &noOpLogger{},
+		runs:           runs,
 
 		newJobCh:           make(chan newJobIn),
 		removeJobCh:        make(chan uuid.UUID),
 		removeJobsByTagsCh: make(chan []string),
 		startCh:            make(chan struct{}),
 		startedCh:          make(chan struct{}),
-		stopCh:             make(chan chan error),
+		stopCh:             make(chan stopRequest),
 		shutdownErrCh:      make(chan error, 1),
 		jobOutRequestCh:    make(chan *jobOutRequest),
 		runJobRequestCh:    make(chan runJobRequest),
@@ -228,7 +246,7 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 	}
 
 	go func() {
-		s.logger.Info("gocron: new scheduler created")
+		safeLog(s.logger, LogLevelInfo, "gocron: new scheduler created")
 		for {
 			select {
 			case id := <-s.exec.jobsOutForRescheduling:
@@ -269,7 +287,7 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 				s.stopScheduler(result)
 
 			case <-s.shutdownCtx.Done():
-				s.stopScheduler(s.shutdownErrCh)
+				s.stopScheduler(stopRequest{result: s.shutdownErrCh, source: "shutdown"})
 				return
 			}
 		}
@@ -290,10 +308,37 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 // are not blocked by requests from the caller for information
 // about jobs.
 
-func (s *scheduler) stopScheduler(result chan<- error) {
-	s.logger.Debug("gocron: stopping scheduler")
+func (s *scheduler) stopScheduler(req stopRequest) {
+	// Snapshot the state that describes the stop before anything is torn
+	// down. "pending" is every run that is queued but has not started;
+	// these are exactly the invocations that can be lost if the stop is
+	// not clean, so they are named individually below and counted in the
+	// terminal summary.
+	wasStarted := s.started.Load()
+	pendingBefore := s.runs.queued()
 
-	if s.started.Load() {
+	// A stop request is always recorded (including the no-op stop of an
+	// already-stopped scheduler), because that is the event an operator
+	// needs in order to see that a stop was asked for. The terminal
+	// record below is appended only once; see its comment.
+	safeLog(s.logger, LogLevelInfo, "gocron: stopping scheduler",
+		"event", logEventSchedulerStopRequested,
+		"source", req.source,
+		"started", wasStarted,
+		"pending_runs", len(pendingBefore),
+		"jobs", len(s.jobs),
+	)
+	for _, ref := range pendingBefore {
+		safeLog(s.logger, LogLevelDebug, "gocron: job still waiting at stop",
+			"event", logEventSchedulerStopWaiting,
+			"run_id", string(ref.id),
+			"job_id", ref.jobID.String(),
+			"job_name", ref.jobName,
+			"source", req.source,
+		)
+	}
+
+	if wasStarted {
 		s.exec.stopCh <- struct{}{}
 	}
 
@@ -304,7 +349,7 @@ func (s *scheduler) stopScheduler(result chan<- error) {
 		<-j.ctx.Done()
 	}
 	var err error
-	if s.started.Load() {
+	if wasStarted {
 		// Use the executor's clock so fake clocks in tests behave
 		// consistently with the rest of the shutdown path (executor.stop
 		// already times out on e.clock).
@@ -316,6 +361,45 @@ func (s *scheduler) stopScheduler(result chan<- error) {
 			err = ErrStopExecutorTimedOut
 		}
 	}
+
+	// Runs that were still queued when the stop was requested are the ones
+	// a stop trace has to account for. notStarted counts the ones that
+	// never reached the started state; abandoned is the set the scheduler
+	// retired itself (the executor may have retired the others already).
+	// Whichever of the scheduler and executor retires a queued run first
+	// logs it; the other observes it as already terminal and stays quiet,
+	// so a late callback or a duplicate stop cannot double-log a run.
+	notStarted := s.runs.neverStarted(pendingBefore)
+	abandoned := s.runs.abandonQueued()
+	for _, ref := range abandoned {
+		safeLog(s.logger, LogLevelInfo, "gocron: job canceled before it started",
+			"event", logEventJobCanceled,
+			"run_id", string(ref.id),
+			"job_id", ref.jobID.String(),
+			"job_name", ref.jobName,
+			"stage", "queued",
+		)
+	}
+
+	// The terminal stop record keeps its historical message and Debug
+	// level. It is appended only when the scheduler was actually running
+	// (or had work in flight): a repeated StopJobs on an already-stopped
+	// scheduler still answers the caller but does not append a second
+	// terminal record.
+	if wasStarted || len(pendingBefore) > 0 {
+		safeLog(s.logger, LogLevelDebug, "gocron: scheduler stopped",
+			"event", logEventSchedulerStopped,
+			"source", req.source,
+			"pending_runs", len(pendingBefore),
+			"not_started_runs", notStarted,
+			"canceled_runs", len(abandoned),
+			"err", errText(err),
+		)
+	}
+
+	// Cleanup happens after logging, but safeLog swallows a panicking
+	// Logger, so a failed write cannot skip the context refresh below or
+	// leave jobs holding stale contexts for the next Start.
 	for id, j := range s.jobs {
 		oldCtx := j.ctx
 		if j.parentCtx == nil {
@@ -331,12 +415,22 @@ func (s *scheduler) stopScheduler(result chan<- error) {
 		s.jobs[id] = j
 	}
 
+	result := req.result
 	result <- err
 	s.started.Store(false)
-	s.logger.Debug("gocron: scheduler stopped")
 
 	// Notify monitor that scheduler has stopped
 	s.notifySchedulerStopped()
+}
+
+// errText renders err for log fields without embedding a nil interface
+// in the output (a nil error prints as "<nil>", which reads as a
+// missing value).
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // selectAllJobsOutRequest handles Scheduler.Jobs() calls. Snapshots the
@@ -389,10 +483,7 @@ func (s *scheduler) selectRunJobRequest(run runJobRequest) {
 		case run.outChan <- ErrJobRunNowFailed:
 		case <-s.shutdownCtx.Done():
 		}
-	case s.exec.jobsIn <- jobIn{
-		id:            j.id,
-		shouldSendOut: false,
-	}:
+	case s.exec.jobsIn <- s.makeJobIn(j, false):
 		select {
 		case run.outChan <- nil:
 		case <-s.shutdownCtx.Done():
@@ -594,6 +685,9 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 	}
 
 	j.nextScheduled = insertNextScheduled(j.nextScheduled, next)
+	// Copy the job into the closure: the timer callback runs on its own
+	// goroutine and only needs the id, name, and type-shape of the job.
+	job := j
 	j.timer = s.exec.clock.AfterFunc(next.Sub(s.now()), func() {
 		// set the actual timer on the job here and listen for
 		// shut down events so that the job doesn't attempt to
@@ -601,10 +695,7 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 		select {
 		case <-s.shutdownCtx.Done():
 			return
-		case s.exec.jobsIn <- jobIn{
-			id:            j.id,
-			shouldSendOut: true,
-		}:
+		case s.exec.jobsIn <- s.makeJobIn(job, true):
 		}
 	})
 	// update the job with its new next and last run times and timer.
@@ -741,16 +832,34 @@ func (s *scheduler) selectJobOutRequest(out *jobOutRequest) {
 	close(out.outChan)
 }
 
-// dispatchJobRun sends an immediate run request for id to the executor,
+// dispatchJobRun sends an immediate run request for j to the executor,
 // respecting scheduler shutdown. Used for both start-immediately jobs and
 // grace-triggered fires.
-func (s *scheduler) dispatchJobRun(id uuid.UUID) {
+func (s *scheduler) dispatchJobRun(j internalJob) {
 	select {
 	case <-s.shutdownCtx.Done():
-	case s.exec.jobsIn <- jobIn{
-		id:            id,
-		shouldSendOut: true,
-	}:
+	case s.exec.jobsIn <- s.makeJobIn(j, true):
+	}
+}
+
+// makeJobIn creates the executor dispatch for one run of j. The run is
+// registered with the diagnostics tracker here, at the point it is
+// queued, so the queued event and every later event for that dispatch
+// share one run_id. The job name travels with the dispatch so the
+// executor can emit events even if the job has since been removed.
+func (s *scheduler) makeJobIn(j internalJob, shouldSendOut bool) jobIn {
+	ref := s.runs.newRun(j.id, j.name)
+	safeLog(s.logger, LogLevelInfo, "gocron: job queued",
+		"event", logEventJobQueued,
+		"run_id", string(ref.id),
+		"job_id", j.id.String(),
+		"job_name", j.name,
+		"should_send_out", shouldSendOut,
+	)
+	return jobIn{
+		id:            j.id,
+		runID:         ref.id,
+		shouldSendOut: shouldSendOut,
 	}
 }
 
@@ -770,7 +879,7 @@ func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
 	next := j.startTime
 	if j.startImmediately {
 		next = s.now()
-		s.dispatchJobRun(j.id)
+		s.dispatchJobRun(j)
 	} else {
 		if next.IsZero() {
 			next = j.next(s.now())
@@ -789,7 +898,7 @@ func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
 				if !j.stopTime.IsZero() && !next.Before(j.stopTime) {
 					return j, true
 				}
-				s.dispatchJobRun(j.id)
+				s.dispatchJobRun(j)
 				j.startTime = next
 				j.nextScheduled = insertNextScheduled(j.nextScheduled, next)
 				return j, false
@@ -800,9 +909,9 @@ func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
 			return j, true
 		}
 
-		id := j.id
+		job := j
 		j.timer = s.exec.clock.AfterFunc(next.Sub(s.now()), func() {
-			s.dispatchJobRun(id)
+			s.dispatchJobRun(job)
 		})
 	}
 	j.startTime = next
@@ -852,7 +961,7 @@ func (s *scheduler) selectRemoveJobsByTags(tags []string) {
 }
 
 func (s *scheduler) selectStart() {
-	s.logger.Debug("gocron: scheduler starting")
+	safeLog(s.logger, LogLevelDebug, "gocron: scheduler starting")
 	go s.exec.start()
 
 	s.started.Store(true)
@@ -869,7 +978,7 @@ func (s *scheduler) selectStart() {
 	select {
 	case <-s.shutdownCtx.Done():
 	case s.startedCh <- struct{}{}:
-		s.logger.Info("gocron: scheduler started")
+		safeLog(s.logger, LogLevelInfo, "gocron: scheduler started", "event", logEventSchedulerStarted)
 	}
 }
 
@@ -1139,7 +1248,7 @@ func (s *scheduler) RemoveJob(id uuid.UUID) error {
 
 func (s *scheduler) Start() {
 	if s.started.Load() {
-		s.logger.Warn("gocron: scheduler already started")
+		safeLog(s.logger, LogLevelWarn, "gocron: scheduler already started")
 		return
 	}
 
@@ -1175,7 +1284,7 @@ func (s *scheduler) StopJobsWithContext(ctx context.Context) error {
 	select {
 	case <-s.shutdownCtx.Done():
 		return nil
-	case s.stopCh <- result:
+	case s.stopCh <- stopRequest{result: result, source: "StopJobs"}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -1200,7 +1309,7 @@ func (s *scheduler) Shutdown() error {
 }
 
 func (s *scheduler) ShutdownWithContext(ctx context.Context) error {
-	s.logger.Debug("scheduler shutting down")
+	safeLog(s.logger, LogLevelDebug, "scheduler shutting down")
 
 	s.shutdownCancel()
 	if !s.started.Load() {

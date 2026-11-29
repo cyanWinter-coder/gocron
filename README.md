@@ -170,6 +170,30 @@ Logs can be enabled.
 The Logger interface can be implemented with your desired logging library.
 The provided NewLogger uses the standard library's log package.
 
+Each logged record is made of a human-readable message plus optional
+`slog`-style key/value pairs. The scheduler never depends on logging to
+make a decision: a Logger that panics on write is contained, so a failed
+log write cannot change a job's outcome or skip cleanup.
+
+Job run diagnostics
+- Every job dispatch is assigned a `run_id` that is included in all of its
+events:
+  `job_queued`, `job_started`, `job_skipped` (with a `cause` such as
+  `not_leader`, `limit_reschedule`, `singleton_reschedule` or
+  `before_job_runs_error`), `job_completed`, `job_failed` and
+  `job_canceled`. A rescheduled job gets a new `run_id` for its next
+  dispatch.
+- Stopping the scheduler records `scheduler_stop_requested` (`source` is
+  `StopJobs` or `shutdown`, with `pending_runs` and `jobs`), every
+  `scheduler_stop_waiting` run that is still queued (`run_id`), the
+  executor drain (`executor_stop_drained`), and a final
+  `scheduler_stopped` record with `pending_runs`, `not_started_runs` and
+  `canceled_runs`. This makes it possible to see which step a stop is
+  stuck in and which work never started.
+- A run can only transition once from queued to a terminal event, so a
+  duplicate `StopJobs` call or a late completion callback does not append
+  a second terminal record.
+
 ### Metrics
 Metrics may be collected from the execution of each job and scheduler lifecycle events.
 - [**Monitor**](https://pkg.go.dev/github.com/go-co-op/gocron/v2#Monitor):
