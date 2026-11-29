@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jonboulle/clockwork"
@@ -21,6 +22,13 @@ type executor struct {
 	clock clockwork.Clock
 	// the executor's logger
 	logger Logger
+
+	// generation identifies the current executor start. It is advanced by
+	// the executor goroutine for every start and stamped onto all work
+	// accepted during that start. Runners drop work stamped with an older
+	// generation, so pre-stop work still queued in a buffered channel can
+	// never execute (or write job state) after a restart.
+	generation uint64
 
 	// receives jobs scheduled to execute
 	jobsIn chan jobIn
@@ -82,6 +90,51 @@ type jobOutCompleted struct {
 type jobIn struct {
 	id            uuid.UUID
 	shouldSendOut bool
+	// run identifies the executor generation that accepted this job. A
+	// runner from a later generation drops queued work stamped with an
+	// older generation, so a stop cannot be followed by a late execution
+	// of pre-stop work after a restart. Zero means "unstamped" and is
+	// accepted (used by unit tests that drive the runners directly).
+	run uint64
+	// slot owns the limit-mode reschedule token acquired for this job, if
+	// any. Exactly one component owns it at a time: the producer transfers
+	// ownership to the runner when the send succeeds, and the runner
+	// releases it on every terminal path (completion, skip, panic,
+	// cancellation and stale-drop alike). Nil for wait mode and standard
+	// jobs.
+	slot *runSlot
+}
+
+// runSlot owns a single limit-mode reschedule token. release is
+// idempotent so that every terminal path of a dispatch can release it
+// without risking a double release or a negative capacity. This is the
+// "temporary resource cleaned by an idempotent path" guarantee: no slot
+// can leak regardless of which exit the dispatch takes.
+type runSlot struct {
+	limiter chan struct{}
+	once    sync.Once
+}
+
+func (s *runSlot) release() {
+	if s == nil || s.limiter == nil {
+		return
+	}
+	s.once.Do(func() { <-s.limiter })
+}
+
+// acquireLimitSlot non-blockingly takes a token from limiter and returns
+// a slot that owns it. It reports false when no token is available, which
+// for limit-mode is the signal to reschedule the run for a later tick.
+func acquireLimitSlot(limiter chan struct{}) (*runSlot, bool) {
+	if limiter == nil {
+		return nil, false
+	}
+	select {
+	case limiter <- struct{}{}:
+		return &runSlot{limiter: limiter}, true
+	default:
+		return nil, false
+	}
 }
 
 type singletonRunner struct {
@@ -113,6 +166,12 @@ func (e *executor) start() {
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	e.stopOnce = &sync.Once{}
 
+	// Each start begins a new generation. Work accepted during this start
+	// is stamped with gen, and runners drop anything stamped earlier, so a
+	// dispatch that was still queued when the previous run stopped can
+	// never execute after a restart.
+	gen := atomic.AddUint64(&e.generation, 1)
+
 	// standardJobsWg tracks the standard (non-singleton, non-limit-mode) jobs in flight.
 	standardJobsWg := &waitGroupWithMutex{}
 
@@ -122,6 +181,21 @@ func (e *executor) start() {
 
 	// create a fresh map for tracking singleton runners
 	e.singletonRunners = &sync.Map{}
+
+	if e.limitMode != nil {
+		// Start from clean limit-mode bookkeeping. A previous run that
+		// panicked or timed out may have left a singleton marked as
+		// running; that mark must not make the job look "already
+		// running" forever.
+		e.limitMode.singletonJobsMu.Lock()
+		e.limitMode.singletonJobs = make(map[uuid.UUID]struct{})
+		e.limitMode.singletonJobsMu.Unlock()
+
+		// Discard work left in the shared queue by the previous run.
+		// Its runners have already stopped, so nothing else would release
+		// the reschedule tokens attached to those entries.
+		e.drainStaleLimitQueue()
+	}
 
 	// start the for-loop that is the executor
 	// selecting on channels for work to do
@@ -133,6 +207,7 @@ func (e *executor) start() {
 		// 2. sent from time.AfterFuncs in which job schedules
 		// 	  are spun up by the scheduler
 		case jIn := <-e.jobsIn:
+			jIn.run = gen
 			select {
 			case <-e.stopCh:
 				e.stop(standardJobsWg, singletonJobsWg, limitModeJobsWg)
@@ -149,7 +224,7 @@ func (e *executor) start() {
 				e.limitMode.started = true
 				for i := e.limitMode.limit; i > 0; i-- {
 					limitModeJobsWg.Add(1)
-					go e.limitModeRunner("limitMode-"+strconv.Itoa(int(i)), e.limitMode.in, limitModeJobsWg, e.limitMode.mode, e.limitMode.rescheduleLimiter)
+					go e.limitModeRunner(e.ctx, "limitMode-"+strconv.Itoa(int(i)), e.limitMode.in, limitModeJobsWg, e.limitMode.mode, e.limitMode.rescheduleLimiter)
 				}
 			}
 
@@ -165,14 +240,8 @@ func (e *executor) start() {
 				// limiting the total number of concurrently running jobs
 				if e.limitMode != nil {
 					if e.limitMode.mode == LimitModeReschedule {
-						select {
-						// rescheduleLimiter is a channel the size of the limit
-						// this blocks publishing to the channel and keeps
-						// the executor from building up a waiting queue
-						// and forces rescheduling
-						case e.limitMode.rescheduleLimiter <- struct{}{}:
-							e.limitMode.in <- jIn
-						default:
+						slot, ok := acquireLimitSlot(e.limitMode.rescheduleLimiter)
+						if !ok {
 							// all runners are busy, reschedule the work for later
 							// which means we just skip it here and do nothing
 							// TODO when metrics are added, this should increment a rescheduled metric
@@ -185,8 +254,18 @@ func (e *executor) start() {
 									e.scheduler.notifyConcurrencyLimitReached("limit", e.scheduler.jobFromInternalJob(*job))
 								}
 							}
-							e.sendOutForRescheduling(&jIn)
-							e.sendOutForNextRunUpdate(&jIn)
+							e.sendOutForRescheduling(executorCtx, &jIn)
+							e.sendOutForNextRunUpdate(executorCtx, &jIn)
+							return
+						}
+						jIn.slot = slot
+						// The runner that dequeues the job owns the token
+						// from here on. If the send never happens (executor
+						// stopping) the token must be handed back here.
+						select {
+						case e.limitMode.in <- jIn:
+						case <-executorCtx.Done():
+							slot.release()
 						}
 					} else {
 						// since we're not using LimitModeReschedule, but instead using LimitModeWait
@@ -196,9 +275,12 @@ func (e *executor) start() {
 						// TODO when metrics are added, this should increment a wait metric
 						// For intervalFromCompletion, skip rescheduling here - it will happen after job completes
 						if j := requestJobCtx(ctx, jIn.id, e.jobOutRequest); j == nil || !j.intervalFromCompletion {
-							e.sendOutForRescheduling(&jIn)
+							e.sendOutForRescheduling(ctx, &jIn)
 						}
-						e.limitMode.in <- jIn
+						select {
+						case e.limitMode.in <- jIn:
+						case <-executorCtx.Done():
+						}
 					}
 				} else {
 					// no limit mode, so we're either running a regular job or
@@ -223,7 +305,7 @@ func (e *executor) start() {
 							}
 							e.singletonRunners.Store(jIn.id, runner)
 							singletonJobsWg.Add(1)
-							go e.singletonModeRunner("singleton-"+jIn.id.String(), runner.in, singletonJobsWg, j.singletonLimitMode, runner.rescheduleLimiter)
+							go e.singletonModeRunner(e.ctx, "singleton-"+jIn.id.String(), runner.in, singletonJobsWg, j.singletonLimitMode, runner.rescheduleLimiter)
 						} else {
 							runner = runnerSrc.(*singletonRunner)
 						}
@@ -231,30 +313,40 @@ func (e *executor) start() {
 						if j.singletonLimitMode == LimitModeReschedule {
 							// reschedule mode uses the limiter channel to check
 							// for a running job and reschedules if the channel is full.
-							select {
-							case runner.rescheduleLimiter <- struct{}{}:
-								runner.in <- jIn
-								// For intervalFromCompletion, skip rescheduling here - it will happen after job completes
-								if !j.intervalFromCompletion {
-									e.sendOutForRescheduling(&jIn)
-								}
-							default:
+							slot, ok := acquireLimitSlot(runner.rescheduleLimiter)
+							if !ok {
 								// runner is busy, reschedule the work for later
 								// which means we just skip it here and do nothing
 								e.incrementJobCounter(*j, SingletonRescheduled)
-								e.sendOutForRescheduling(&jIn)
-								e.sendOutForNextRunUpdate(&jIn)
+								e.sendOutForRescheduling(executorCtx, &jIn)
+								e.sendOutForNextRunUpdate(executorCtx, &jIn)
 								// Notify concurrency limit reached if monitor is configured
 								if e.scheduler != nil && e.scheduler.schedulerMonitor != nil {
 									e.scheduler.notifyConcurrencyLimitReached("singleton", e.scheduler.jobFromInternalJob(*j))
 								}
+								return
+							}
+							jIn.slot = slot
+							select {
+							case runner.in <- jIn:
+								// For intervalFromCompletion, skip rescheduling here - it will happen after job completes
+								if !j.intervalFromCompletion {
+									e.sendOutForRescheduling(executorCtx, &jIn)
+								}
+							case <-executorCtx.Done():
+								// The runner never accepted the job, so it
+								// cannot release the token for us.
+								slot.release()
 							}
 						} else {
 							// wait mode, fill up that queue (buffered channel, so it's ok)
-							runner.in <- jIn
-							// For intervalFromCompletion, skip rescheduling here - it will happen after job completes
-							if !j.intervalFromCompletion {
-								e.sendOutForRescheduling(&jIn)
+							select {
+							case runner.in <- jIn:
+								// For intervalFromCompletion, skip rescheduling here - it will happen after job completes
+								if !j.intervalFromCompletion {
+									e.sendOutForRescheduling(executorCtx, &jIn)
+								}
+							case <-executorCtx.Done():
 							}
 						}
 					} else {
@@ -269,10 +361,12 @@ func (e *executor) start() {
 						// stopping or shutting down can wait for the jobs to
 						// complete.
 						standardJobsWg.Add(1)
-						go func(j internalJob) {
-							e.runJob(j, jIn)
-							standardJobsWg.Done()
-						}(*j)
+						go func(j internalJob, jIn jobIn, executorCtx context.Context) {
+							// Done must run even if the job panics, otherwise
+							// stop would wait for a goroutine that is gone.
+							defer standardJobsWg.Done()
+							e.runJobGuarded(executorCtx, j, jIn)
+						}(*j, jIn, executorCtx)
 					}
 				}
 			}(e.ctx)
@@ -283,11 +377,41 @@ func (e *executor) start() {
 	}
 }
 
-func (e *executor) sendOutForRescheduling(jIn *jobIn) {
+// drainStaleLimitQueue removes entries left in the limit-mode queue from
+// a previous executor run and releases whatever slot each of them owned.
+// It is called from start before any new dispatch is accepted, so every
+// entry it observes belongs to an earlier generation. Releasing through
+// releaseDispatchSlot keeps the release idempotent and also covers the
+// legacy no-slot shape.
+func (e *executor) drainStaleLimitQueue() {
+	for {
+		select {
+		case jIn := <-e.limitMode.in:
+			e.releaseDispatchSlot(jIn, e.limitMode.mode, e.limitMode.rescheduleLimiter)
+		default:
+			return
+		}
+	}
+}
+
+// belongsToCurrentRun reports whether jIn was accepted during the
+// executor run that is still current. Stale dispatches are dropped
+// without touching any job state, preserving the invariant that an
+// uncommitted result is never published.
+func (e *executor) belongsToCurrentRun(jIn jobIn) bool {
+	if jIn.run == 0 {
+		// Unstamped work (unit tests driving a runner directly) is
+		// accepted as before.
+		return true
+	}
+	return jIn.run == atomic.LoadUint64(&e.generation)
+}
+
+func (e *executor) sendOutForRescheduling(ctx context.Context, jIn *jobIn) {
 	if jIn.shouldSendOut {
 		select {
 		case e.jobsOutForRescheduling <- jIn.id:
-		case <-e.ctx.Done():
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -297,11 +421,30 @@ func (e *executor) sendOutForRescheduling(jIn *jobIn) {
 	jIn.shouldSendOut = false
 }
 
-func (e *executor) sendOutForNextRunUpdate(jIn *jobIn) {
+func (e *executor) sendOutForNextRunUpdate(ctx context.Context, jIn *jobIn) {
 	select {
 	case e.jobUpdateNextRuns <- jIn.id:
-	case <-e.ctx.Done():
+	case <-ctx.Done():
 		return
+	}
+}
+
+// releaseDispatchSlot releases the limit-mode token owned by jIn. For
+// dispatches created by the executor the token is carried on jIn.slot.
+// A nil slot with LimitModeReschedule is the legacy shape used by tests
+// (and by channels wired by hand): the token was placed in limiter by
+// the caller, so take it back non-blockingly. Doing nothing when the
+// channel is empty keeps the release idempotent.
+func (e *executor) releaseDispatchSlot(jIn jobIn, limitMode LimitMode, limiter chan struct{}) {
+	if jIn.slot != nil {
+		jIn.slot.release()
+		return
+	}
+	if limitMode == LimitModeReschedule && limiter != nil {
+		select {
+		case <-limiter:
+		default:
+		}
 	}
 }
 
@@ -317,68 +460,105 @@ func (e *executor) sendOutForNextRunUpdate(jIn *jobIn) {
 //   - LimitModeWait: sends block on the queue, so callers wait for a
 //     slot rather than being dropped. See the LimitModeWait doc
 //     warning about queue growth.
-func (e *executor) limitModeRunner(name string, in chan jobIn, wg *waitGroupWithMutex, limitMode LimitMode, rescheduleLimiter chan struct{}) {
+//
+// Every exit path of a dispatch releases its slot and clears its
+// singleton mark, so a panic or cancellation cannot permanently consume
+// concurrency capacity or keep a job marked as running.
+func (e *executor) limitModeRunner(runCtx context.Context, name string, in chan jobIn, wg *waitGroupWithMutex, limitMode LimitMode, rescheduleLimiter chan struct{}) {
+	defer wg.Done()
 	e.logger.Debug("gocron: limitModeRunner starting", "name", name)
 	for {
 		select {
-		case jIn := <-in:
-			select {
-			case <-e.ctx.Done():
-				e.logger.Debug("gocron: limitModeRunner shutting down", "name", name)
-				wg.Done()
-				return
-			default:
-			}
-
-			ctx, cancel := context.WithCancel(e.ctx)
-			j := requestJobCtx(ctx, jIn.id, e.jobOutRequest)
-			cancel()
-			if j != nil {
-				if j.singletonMode {
-					e.limitMode.singletonJobsMu.Lock()
-					_, ok := e.limitMode.singletonJobs[jIn.id]
-					if ok {
-						// this job is already running, so don't run it
-						// but instead reschedule it
-						e.limitMode.singletonJobsMu.Unlock()
-						if jIn.shouldSendOut {
-							select {
-							case <-e.ctx.Done():
-							case <-j.ctx.Done():
-							case e.jobsOutForRescheduling <- j.id:
-							}
-						}
-						e.sendOutForNextRunUpdate(&jIn)
-						// remove the limiter block, as this particular job
-						// was a singleton already running, and we want to
-						// allow another job to be scheduled
-						if limitMode == LimitModeReschedule {
-							<-rescheduleLimiter
-						}
-						continue
-					}
-					e.limitMode.singletonJobs[jIn.id] = struct{}{}
-					e.limitMode.singletonJobsMu.Unlock()
-				}
-				e.runJob(*j, jIn)
-
-				if j.singletonMode {
-					e.limitMode.singletonJobsMu.Lock()
-					delete(e.limitMode.singletonJobs, jIn.id)
-					e.limitMode.singletonJobsMu.Unlock()
-				}
-			}
-
-			// remove the limiter block to allow another job to be scheduled
-			if limitMode == LimitModeReschedule {
-				<-rescheduleLimiter
-			}
-		case <-e.ctx.Done():
-			e.logger.Debug("limitModeRunner shutting down", "name", name)
-			wg.Done()
+		case <-runCtx.Done():
+			e.logger.Debug("gocron: limitModeRunner shutting down", "name", name)
 			return
+		case jIn := <-in:
+			if runCtx.Err() != nil {
+				// This runner belongs to a run that has already been told to
+				// stop. Never execute work, even work stamped with a newer
+				// generation; just return the token and exit.
+				e.releaseDispatchSlot(jIn, limitMode, rescheduleLimiter)
+				return
+			}
+			if !e.belongsToCurrentRun(jIn) {
+				// Work left over from an earlier run. Drop it without
+				// writing any job state, but still give the token back.
+				e.releaseDispatchSlot(jIn, limitMode, rescheduleLimiter)
+				continue
+			}
+			e.handleLimitModeDispatch(runCtx, name, jIn, limitMode, rescheduleLimiter)
 		}
 	}
+}
+
+func (e *executor) handleLimitModeDispatch(runCtx context.Context, name string, jIn jobIn, limitMode LimitMode, rescheduleLimiter chan struct{}) {
+	// The dispatch owns its token until this function returns; release it
+	// exactly once no matter which path is taken.
+	defer e.releaseDispatchSlot(jIn, limitMode, rescheduleLimiter)
+	// A panic anywhere below must not retire this worker: that would
+	// permanently shrink the concurrency limit and leak its slot.
+	defer func() {
+		if r := recover(); r != nil {
+			e.logger.Error("gocron: limit mode run recovered from panic", "name", name, "recover", r)
+		}
+	}()
+
+	select {
+	case <-runCtx.Done():
+		return
+	default:
+	}
+
+	ctx, cancel := context.WithCancel(runCtx)
+	j := requestJobCtx(ctx, jIn.id, e.jobOutRequest)
+	cancel()
+	if j == nil {
+		return
+	}
+	if j.singletonMode {
+		if !e.claimLimitModeSingleton(jIn.id) {
+			// this job is already running, so don't run it
+			// but instead reschedule it
+			if jIn.shouldSendOut {
+				select {
+				case <-runCtx.Done():
+				case <-j.ctx.Done():
+				case e.jobsOutForRescheduling <- j.id:
+				}
+			}
+			e.sendOutForNextRunUpdate(runCtx, &jIn)
+			return
+		}
+		// Clear the mark on every exit path, including panics, so the job
+		// can run again instead of looking perpetually in flight.
+		defer e.releaseLimitModeSingleton(jIn.id)
+	}
+	e.runJobGuarded(runCtx, *j, jIn)
+}
+
+func (e *executor) claimLimitModeSingleton(id uuid.UUID) bool {
+	if e.limitMode == nil {
+		return true
+	}
+	e.limitMode.singletonJobsMu.Lock()
+	defer e.limitMode.singletonJobsMu.Unlock()
+	if e.limitMode.singletonJobs == nil {
+		e.limitMode.singletonJobs = make(map[uuid.UUID]struct{})
+	}
+	if _, ok := e.limitMode.singletonJobs[id]; ok {
+		return false
+	}
+	e.limitMode.singletonJobs[id] = struct{}{}
+	return true
+}
+
+func (e *executor) releaseLimitModeSingleton(id uuid.UUID) {
+	if e.limitMode == nil {
+		return
+	}
+	e.limitMode.singletonJobsMu.Lock()
+	delete(e.limitMode.singletonJobs, id)
+	e.limitMode.singletonJobsMu.Unlock()
 }
 
 // singletonModeRunner is the worker goroutine spawned per job that has
@@ -389,51 +569,172 @@ func (e *executor) limitModeRunner(name string, in chan jobIn, wg *waitGroupWith
 // LimitModeReschedule drops overlapping ticks (job still executing);
 // LimitModeWait queues them up to the channel's buffer
 // (defaultSingletonQueueBuffer, see scheduler.go).
-func (e *executor) singletonModeRunner(name string, in chan jobIn, wg *waitGroupWithMutex, limitMode LimitMode, rescheduleLimiter chan struct{}) {
+func (e *executor) singletonModeRunner(runCtx context.Context, name string, in chan jobIn, wg *waitGroupWithMutex, limitMode LimitMode, rescheduleLimiter chan struct{}) {
+	defer wg.Done()
 	e.logger.Debug("gocron: singletonModeRunner starting", "name", name)
 	for {
 		select {
-		case jIn := <-in:
-			select {
-			case <-e.ctx.Done():
-				e.logger.Debug("gocron: singletonModeRunner shutting down", "name", name)
-				wg.Done()
-				return
-			default:
-			}
-
-			ctx, cancel := context.WithCancel(e.ctx)
-			j := requestJobCtx(ctx, jIn.id, e.jobOutRequest)
-			cancel()
-			if j != nil {
-				// need to set shouldSendOut = false here, as there is a duplicative call to sendOutForRescheduling
-				// inside the runJob function that needs to be skipped. sendOutForRescheduling is previously called
-				// when the job is sent to the singleton mode runner.
-				// Exception: for intervalFromCompletion, we want rescheduling to happen AFTER job completion
-				if !j.intervalFromCompletion {
-					jIn.shouldSendOut = false
-				}
-				e.runJob(*j, jIn)
-			}
-
-			// remove the limiter block to allow another job to be scheduled
-			if limitMode == LimitModeReschedule {
-				<-rescheduleLimiter
-			}
-		case <-e.ctx.Done():
-			e.logger.Debug("singletonModeRunner shutting down", "name", name)
-			wg.Done()
+		case <-runCtx.Done():
+			e.logger.Debug("gocron: singletonModeRunner shutting down", "name", name)
 			return
+		case jIn := <-in:
+			if runCtx.Err() != nil {
+				// This runner belongs to a run that has already been told to
+				// stop. Never execute work, even work stamped with a newer
+				// generation; just return the token and exit.
+				e.releaseDispatchSlot(jIn, limitMode, rescheduleLimiter)
+				return
+			}
+			if !e.belongsToCurrentRun(jIn) {
+				e.releaseDispatchSlot(jIn, limitMode, rescheduleLimiter)
+				continue
+			}
+			e.handleSingletonDispatch(runCtx, name, jIn, limitMode, rescheduleLimiter)
 		}
 	}
 }
 
-func (e *executor) runJob(j internalJob, jIn jobIn) {
+func (e *executor) handleSingletonDispatch(runCtx context.Context, name string, jIn jobIn, limitMode LimitMode, rescheduleLimiter chan struct{}) {
+	defer e.releaseDispatchSlot(jIn, limitMode, rescheduleLimiter)
+	defer func() {
+		if r := recover(); r != nil {
+			e.logger.Error("gocron: singleton run recovered from panic", "name", name, "recover", r)
+		}
+	}()
+
+	select {
+	case <-runCtx.Done():
+		return
+	default:
+	}
+
+	ctx, cancel := context.WithCancel(runCtx)
+	j := requestJobCtx(ctx, jIn.id, e.jobOutRequest)
+	cancel()
+	if j == nil {
+		return
+	}
+	// need to set shouldSendOut = false here, as there is a duplicative call to sendOutForRescheduling
+	// inside the runJob function that needs to be skipped. sendOutForRescheduling is previously called
+	// when the job is sent to the singleton mode runner.
+	// Exception: for intervalFromCompletion, we want rescheduling to happen AFTER job completion
+	if !j.intervalFromCompletion {
+		jIn.shouldSendOut = false
+	}
+	e.runJobGuarded(runCtx, *j, jIn)
+}
+
+// runAttempt tracks the externally visible facts of a single dispatch so
+// that its result can be committed at most once. Concurrent paths and
+// retries that observe the same dispatch must not each publish a
+// completion: the first transition to settled wins.
+type runAttempt struct {
+	// startedAt is the run start time once it has been published to the
+	// scheduler; zero until then.
+	startedAt time.Time
+	// settled is set when the completion notification for this dispatch
+	// has been emitted (or deliberately suppressed because the executor
+	// is stopping). It gates the single allowed final commit.
+	settled bool
+}
+
+// runJobGuarded runs one dispatch and converts a panic escaping runJob
+// into an explicit failure status instead of letting it retire the
+// worker. The panic is reported through the same channels as any other
+// failed run (error listener, monitor, logger); the half-finished run is
+// never committed.
+func (e *executor) runJobGuarded(runCtx context.Context, j internalJob, jIn jobIn) {
+	attempt := &runAttempt{}
+	defer func() {
+		if r := recover(); r != nil {
+			e.finishRunWithPanic(runCtx, j, jIn, attempt, r)
+		}
+	}()
+	e.runJob(runCtx, j, jIn, attempt)
+}
+
+// finishRunWithPanic records an explicit failure for a run that panicked
+// before it could commit. It intentionally does NOT emit a completion for
+// a run that never committed: the previous lastRun/runCount snapshot is
+// kept, so external observers never see a result that was not committed.
+// It does reschedule an unsettled dispatch so a panic cannot also stop the
+// job from ever running again. User callbacks are wrapped so a second
+// panic in reporting cannot take the worker down.
+func (e *executor) finishRunWithPanic(runCtx context.Context, j internalJob, jIn jobIn, attempt *runAttempt, recoverData any) {
+	err := fmt.Errorf("%w from %v", ErrPanicRecovered, recoverData)
+	e.logger.Error("gocron: job run recovered from panic", "job", j.name, "recover", recoverData)
+
+	if !attempt.settled {
+		// The dispatch had not reached its completion gate (for example
+		// the panic came from a listener, a locker, or an
+		// interval-from-completion task). Keep the run uncommitted, but
+		// still report for rescheduling; sendOutForRescheduling is a
+		// no-op when the regular path already reported.
+		safeCall(func() { e.sendOutForRescheduling(runCtx, &jIn) })
+	}
+
+	safeCall(func() { _ = callJobFuncWithParams(j.afterJobRunsWithError, j.id, j.name, err) })
+	safeCall(func() { e.incrementJobCounter(j, Fail) })
+
+	// Close the timing snapshot only if the start was published; leaving
+	// it open would make IsRunning report true forever. The run start
+	// time itself is retained (the old snapshot is not replaced by a
+	// completion).
+	if !attempt.startedAt.IsZero() {
+		endTime := e.clock.Now()
+		safeCall(func() { e.recordJobTimingWithStatus(attempt.startedAt, endTime, j, Fail, err) })
+		select {
+		case e.jobTimingUpdateCh <- jobTimingUpdate{id: j.id, completedAt: endTime}:
+		case <-runCtx.Done():
+		}
+		safeCall(func() {
+			if e.scheduler != nil && e.scheduler.schedulerMonitor != nil {
+				jobObj := e.scheduler.jobFromInternalJob(j)
+				e.scheduler.notifyJobFailed(jobObj, err)
+				e.scheduler.notifyJobExecutionTime(jobObj, endTime.Sub(attempt.startedAt))
+			}
+		})
+	} else {
+		safeCall(func() {
+			if e.scheduler != nil && e.scheduler.schedulerMonitor != nil {
+				e.scheduler.notifyJobFailed(e.scheduler.jobFromInternalJob(j), err)
+			}
+		})
+	}
+}
+
+// safeCall runs fn and swallows a panic from user-supplied callbacks so
+// failure reporting is best-effort and cannot re-panic the worker.
+func safeCall(fn func()) {
+	defer func() { _ = recover() }()
+	fn()
+}
+
+// settleAttempt emits the completion notification for this dispatch if
+// and only if it has not been emitted already. It returns true when this
+// call was the one that committed the result, false for a duplicate or
+// when the executor is stopping. This is the "only one result becomes the
+// final commit" gate shared by the normal, skipped and
+// interval-from-completion paths.
+func (e *executor) settleAttempt(runCtx context.Context, j internalJob, attempt *runAttempt, skipped bool) bool {
+	if attempt.settled {
+		return false
+	}
+	attempt.settled = true
+	select {
+	case e.jobsOutCompleted <- jobOutCompleted{id: j.id, skipped: skipped}:
+		return true
+	case <-runCtx.Done():
+		return false
+	}
+}
+
+func (e *executor) runJob(runCtx context.Context, j internalJob, jIn jobIn, attempt *runAttempt) {
 	if j.ctx == nil {
 		return
 	}
 	select {
-	case <-e.ctx.Done():
+	case <-runCtx.Done():
 		return
 	case <-j.ctx.Done():
 		return
@@ -446,9 +747,9 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 
 	if e.elector != nil {
 		if err := e.elector.IsLeader(j.ctx); err != nil {
-			e.sendOutForRescheduling(&jIn)
+			e.sendOutForRescheduling(runCtx, &jIn)
 			e.incrementJobCounter(j, Skip)
-			e.sendOutForNextRunUpdate(&jIn)
+			e.sendOutForNextRunUpdate(runCtx, &jIn)
 			return
 		}
 	} else if !j.disabledLocker && j.locker != nil {
@@ -460,9 +761,9 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 			// in practice. We discard the error to keep listener execution
 			// best-effort. This applies to every listener call in this file.
 			_ = callJobFuncWithParams(j.afterLockError, j.id, j.name, err)
-			e.sendOutForRescheduling(&jIn)
+			e.sendOutForRescheduling(runCtx, &jIn)
 			e.incrementJobCounter(j, Skip)
-			e.sendOutForNextRunUpdate(&jIn)
+			e.sendOutForNextRunUpdate(runCtx, &jIn)
 			return
 		}
 		defer func() { _ = lock.Unlock(context.WithoutCancel(j.ctx)) }()
@@ -470,9 +771,9 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 		lock, err := e.locker.Lock(j.ctx, j.name)
 		if err != nil {
 			_ = callJobFuncWithParams(j.afterLockError, j.id, j.name, err)
-			e.sendOutForRescheduling(&jIn)
+			e.sendOutForRescheduling(runCtx, &jIn)
 			e.incrementJobCounter(j, Skip)
-			e.sendOutForNextRunUpdate(&jIn)
+			e.sendOutForNextRunUpdate(runCtx, &jIn)
 			return
 		}
 		defer func() { _ = lock.Unlock(context.WithoutCancel(j.ctx)) }()
@@ -494,11 +795,8 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 
 	err := callJobFuncWithParams(j.beforeJobRunsSkipIfBeforeFuncErrors, j.id, j.name)
 	if err != nil {
-		e.sendOutForRescheduling(&jIn)
-		select {
-		case e.jobsOutCompleted <- jobOutCompleted{id: j.id, skipped: true}:
-		case <-e.ctx.Done():
-		}
+		e.sendOutForRescheduling(runCtx, &jIn)
+		e.settleAttempt(runCtx, j, attempt, true)
 		// Notify job failed (before actual run)
 		if e.scheduler != nil && e.scheduler.schedulerMonitor != nil {
 			e.scheduler.notifyJobFailed(e.scheduler.jobFromInternalJob(j), err)
@@ -514,17 +812,15 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 	// For intervalFromCompletion, we need to reschedule AFTER the job completes,
 	// not before. For regular jobs, we reschedule before execution (existing behavior).
 	if !j.intervalFromCompletion {
-		e.sendOutForRescheduling(&jIn)
-		select {
-		case e.jobsOutCompleted <- jobOutCompleted{id: j.id}:
-		case <-e.ctx.Done():
-		}
+		e.sendOutForRescheduling(runCtx, &jIn)
+		e.settleAttempt(runCtx, j, attempt, false)
 	}
 
 	startTime := e.clock.Now()
+	attempt.startedAt = startTime
 	select {
 	case e.jobTimingUpdateCh <- jobTimingUpdate{id: j.id, startedAt: startTime}:
-	case <-e.ctx.Done():
+	case <-runCtx.Done():
 	}
 	if j.afterJobRunsWithPanic != nil {
 		err = e.callJobWithRecover(j)
@@ -539,7 +835,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 		e.recordJobTimingWithStatus(startTime, endTime, j, Fail, err)
 		select {
 		case e.jobTimingUpdateCh <- jobTimingUpdate{id: j.id, completedAt: endTime}:
-		case <-e.ctx.Done():
+		case <-runCtx.Done():
 		}
 		// Notify job failed
 		if e.scheduler != nil && e.scheduler.schedulerMonitor != nil {
@@ -554,7 +850,7 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 		e.recordJobTimingWithStatus(startTime, endTime, j, Success, nil)
 		select {
 		case e.jobTimingUpdateCh <- jobTimingUpdate{id: j.id, completedAt: endTime}:
-		case <-e.ctx.Done():
+		case <-runCtx.Done():
 		}
 		// Notify job completed
 		if e.scheduler != nil && e.scheduler.schedulerMonitor != nil {
@@ -566,11 +862,8 @@ func (e *executor) runJob(j internalJob, jIn jobIn) {
 
 	// For intervalFromCompletion, reschedule AFTER the job completes
 	if j.intervalFromCompletion {
-		select {
-		case e.jobsOutCompleted <- jobOutCompleted{id: j.id}:
-		case <-e.ctx.Done():
-		}
-		e.sendOutForRescheduling(&jIn)
+		e.settleAttempt(runCtx, j, attempt, false)
+		e.sendOutForRescheduling(runCtx, &jIn)
 	}
 }
 
@@ -681,6 +974,15 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 			}
 		}
 		timer.Stop()
+
+		// Reset the limit-mode start flag before reporting completion, so
+		// a scheduler that calls Start as soon as it observes e.done always
+		// sees a clean state. Reporting first would race the next start's
+		// read of started and could leave the runners unstarted.
+		if e.limitMode != nil {
+			e.limitMode.started = false
+		}
+
 		if count < 3 {
 			e.done <- ErrStopJobsTimedOut
 			e.logger.Debug("gocron: executor stopped - timed out")
@@ -689,9 +991,5 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 			e.logger.Debug("gocron: executor stopped")
 		}
 		waiterCancel()
-
-		if e.limitMode != nil {
-			e.limitMode.started = false
-		}
 	})
 }
