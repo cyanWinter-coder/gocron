@@ -4460,7 +4460,7 @@ func TestScheduler_advancePastNow(t *testing.T) {
 	t.Run("already-future next returned unchanged", func(t *testing.T) {
 		future := now.Add(time.Hour)
 		j := internalJob{jobSchedule: stubSchedule{nextFunc: func(_ time.Time) time.Time { t.Fatal("next must not be called"); return time.Time{} }}}
-		got, ok := s.advancePastNow(j, future)
+		got, ok := s.advancePastNowAt(j, future, now)
 		require.True(t, ok)
 		require.Equal(t, future, got)
 	})
@@ -4471,13 +4471,13 @@ func TestScheduler_advancePastNow(t *testing.T) {
 		done := make(chan struct{})
 		var ok bool
 		go func() {
-			_, ok = s.advancePastNow(j, past)
+			_, ok = s.advancePastNowAt(j, past, now)
 			close(done)
 		}()
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
-			t.Fatal("advancePastNow spun on a non-advancing next() (regression)")
+			t.Fatal("advancePastNowAt spun on a non-advancing next() (regression)")
 		}
 		require.False(t, ok)
 	})

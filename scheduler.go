@@ -245,7 +245,7 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 				s.selectNewJob(in)
 
 			case id := <-s.removeJobCh:
-				s.selectRemoveJob(id)
+				s.removeJob(id)
 
 			case tags := <-s.removeJobsByTagsCh:
 				s.selectRemoveJobsByTags(tags)
@@ -293,18 +293,25 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 func (s *scheduler) stopScheduler(result chan<- error) {
 	s.logger.Debug("gocron: stopping scheduler")
 
-	if s.started.Load() {
-		s.exec.stopCh <- struct{}{}
-	}
-
+	// 1. Close the intake first. Stopping every job timer and cancelling
+	// its context prevents new AfterFunc callbacks from dispatching work
+	// into the executor while it is draining; a timer that fires after
+	// this point finds its context already cancelled and is discarded by
+	// runJob before producing any side effect.
 	for _, j := range s.jobs {
 		j.stop()
 	}
 	for _, j := range s.jobs {
 		<-j.ctx.Done()
 	}
+
+	// 2. Only now tell the executor to stop, then wait for the work that
+	// was already in flight to finish (bounded by stopTimeout). No new
+	// work can arrive during the wait because the timers above are gone.
 	var err error
 	if s.started.Load() {
+		s.exec.stopCh <- struct{}{}
+
 		// Use the executor's clock so fake clocks in tests behave
 		// consistently with the rest of the shutdown path (executor.stop
 		// already times out on e.clock).
@@ -316,19 +323,23 @@ func (s *scheduler) stopScheduler(result chan<- error) {
 			err = ErrStopExecutorTimedOut
 		}
 	}
-	for id, j := range s.jobs {
+
+	// 3. Release and refresh per-job resources so a subsequent Start()
+	// gets a fresh context (and timer, armed by prepareFirstRun).
+	for _, j := range s.jobs {
 		oldCtx := j.ctx
 		if j.parentCtx == nil {
 			j.parentCtx = s.shutdownCtx
 		}
 		j.ctx, j.cancel = context.WithCancel(j.parentCtx)
+		j.timer = nil
 
 		// also replace the old context with the new one in the parameters
 		if len(j.parameters) > 0 && j.parameters[0] == oldCtx {
 			j.parameters[0] = j.ctx
 		}
 
-		s.jobs[id] = j
+		s.storeJob(j)
 	}
 
 	result <- err
@@ -400,28 +411,17 @@ func (s *scheduler) selectRunJobRequest(run runJobRequest) {
 	}
 }
 
-// selectRemoveJob deletes a single job by id and cancels its running
-// context. No-op if the id is unknown.
-func (s *scheduler) selectRemoveJob(id uuid.UUID) {
-	j, ok := s.jobs[id]
-	if !ok {
-		return
-	}
-	if s.schedulerMonitor != nil {
-		out := s.jobFromInternalJob(j)
-		s.notifyJobUnregistered(out)
-	}
-	j.stop()
-	delete(s.jobs, id)
-}
-
-// advancePastNow advances next via j.next until it is no longer before s.now(),
+// advancePastNowAt advances next via j.next until it is no longer before now,
 // returning the new time and ok=true. Returns ok=false if next() ever produces
 // the zero time or fails to make forward progress (which would otherwise spin
 // the scheduler goroutine forever. Callers should treat ok=false the same way
 // they treat an exhausted schedule and remove the job.
-func (s *scheduler) advancePastNow(j internalJob, next time.Time) (time.Time, bool) {
-	for next.Before(s.now()) {
+//
+// now is supplied by the caller from a single snapshot taken at the start of
+// the scheduling event; it is never re-read here, so a clock jump mid-event
+// cannot make the loop observe contradictory "now" values.
+func (s *scheduler) advancePastNowAt(j internalJob, next, now time.Time) (time.Time, bool) {
+	for next.Before(now) {
 		n := j.next(next)
 		if n.IsZero() || !n.After(next) {
 			return time.Time{}, false
@@ -437,7 +437,7 @@ func (s *scheduler) advancePastNow(j internalJob, next time.Time) (time.Time, bo
 // or fails to make forward progress, which would otherwise either loop forever
 // or fall through with a zero next that arms AfterFunc with a large negative
 // duration and busy-loops the scheduler goroutine. This mirrors the guard in
-// advancePastNow; callers should treat ok=false as an exhausted schedule and
+// advancePastNowAt; callers should treat ok=false as an exhausted schedule and
 // remove the job. See issue #943 for the failure class.
 func (s *scheduler) advanceNextPastDuplicates(j internalJob, next time.Time) (time.Time, bool) {
 	for nextScheduledContains(j.nextScheduled, next) {
@@ -451,7 +451,7 @@ func (s *scheduler) advanceNextPastDuplicates(j internalJob, next time.Time) (ti
 }
 
 // firstRunAction communicates how the scheduler should handle a
-// newly-dispatched job's first scheduled run after firstRunOrGrace has
+// newly-dispatched job's first scheduled run after firstRunOrGraceAt has
 // resolved any past-time drift.
 type firstRunAction uint8
 
@@ -469,29 +469,77 @@ const (
 	firstRunDrop
 )
 
-// firstRunOrGrace resolves the first-run time for a newly-dispatched
+// firstRunOrGraceAt resolves the first-run time for a newly-dispatched
 // job. Behavior:
 //
 //   - If next is not before now, it is returned with firstRunSchedule.
 //   - If next is before now and the job's startAtGrace tolerates the
 //     drift (now.Sub(next) <= j.startAtGrace), now is returned with
 //     firstRunFireNow so the caller can dispatch immediately.
-//   - Otherwise advancePastNow is consulted; if it too fails to find a
+//   - Otherwise advancePastNowAt is consulted; if it too fails to find a
 //     future run the schedule is exhausted and firstRunDrop is returned.
 //
+// now is a single snapshot shared by the whole scheduling event (see
+// prepareFirstRun), so every comparison in this function agrees on the
+// same current time even if the wall clock jumps while it runs.
+//
 // See WithStartAtGrace.
-func (s *scheduler) firstRunOrGrace(j internalJob, next time.Time) (time.Time, firstRunAction) {
-	now := s.now()
+func (s *scheduler) firstRunOrGraceAt(j internalJob, next, now time.Time) (time.Time, firstRunAction) {
 	if !next.Before(now) {
 		return next, firstRunSchedule
 	}
 	if j.startAtGrace > 0 && now.Sub(next) <= j.startAtGrace {
 		return now, firstRunFireNow
 	}
-	if advanced, ok := s.advancePastNow(j, next); ok {
+	if advanced, ok := s.advancePastNowAt(j, next, now); ok {
 		return advanced, firstRunSchedule
 	}
 	return time.Time{}, firstRunDrop
+}
+
+// storeJob is the single commit entry for a job's scheduling state.
+// Every mutation of the s.jobs map on the scheduler goroutine goes
+// through here (the only other map mutation is the delete inside
+// removeJob), which keeps the "all job state is produced and committed
+// by the scheduler goroutine alone" invariant explicit and gives future
+// invariant checks one place to live.
+func (s *scheduler) storeJob(j internalJob) {
+	s.jobs[j.id] = j
+}
+
+// removeJob is the single terminal-state entry for a job's lifecycle.
+// It notifies monitors, stops the timer and cancels the context (the
+// job's intake point), then deletes it from the scheduler. Repeated
+// requests for the same id — duplicate removes, a remove racing a
+// stop-time timer, or a retry after cancellation — all converge here
+// and no-op once the job is gone, so callers cannot observe divergent
+// terminal states for one job.
+func (s *scheduler) removeJob(id uuid.UUID) {
+	j, ok := s.jobs[id]
+	if !ok {
+		return
+	}
+	if s.schedulerMonitor != nil {
+		s.notifyJobUnregistered(s.jobFromInternalJob(j))
+	}
+	j.stop()
+	delete(s.jobs, id)
+}
+
+// armJobTimer arms f to fire at next, returning the timer. The delay is
+// computed against the same now snapshot used to derive next, so the two
+// can never disagree. A non-positive delay (possible when the clock moved
+// backwards between deriving next and arming, or under a grace fire) is
+// clamped to zero rather than handed to the clock as a negative duration,
+// which some timer implementations treat as an error or an unbounded
+// delay. The zero-duration timer matches the historical AfterFunc
+// behavior of firing on the next scheduler turn.
+func (s *scheduler) armJobTimer(next, now time.Time, f func()) clockwork.Timer {
+	delay := next.Sub(now)
+	if delay < 0 {
+		delay = 0
+	}
+	return s.exec.clock.AfterFunc(delay, f)
 }
 
 // selectExecJobsOutForRescheduling handles the executor's post-run
@@ -511,8 +559,14 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 		return
 	}
 
-	if j.stopTimeReached(s.now()) {
-		s.selectRemoveJob(id)
+	// Single time source for the whole reschedule event. Every comparison
+	// and the timer delay below use this one snapshot, so a clock jump
+	// (ntp sync, sleep/wake, manual change) while this handler runs cannot
+	// make an earlier and a later read of "now" disagree.
+	now := s.now()
+
+	if j.stopTimeReached(now) {
+		s.removeJob(id)
 		return
 	}
 
@@ -527,7 +581,7 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 			// For the first run, use the start time or current time
 			scheduleFrom = j.startTime
 			if scheduleFrom.IsZero() {
-				scheduleFrom = s.now()
+				scheduleFrom = now
 			}
 		}
 	} else {
@@ -552,29 +606,55 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 		return
 	}
 
-	if next.Before(s.now()) {
-		// in some cases the next run time can be in the past, for example:
-		// - the time on the machine was incorrect and has been synced with ntp
-		// - the machine went to sleep, and woke up some time later
-		// in those cases, we want to increment to the next run in the future
-		// and schedule the job for that time.
-		var ok bool
-		next, ok = s.advancePastNow(j, next)
-		if !ok {
-			s.selectRemoveJob(id)
+	if !next.After(now) {
+		// The anchor-derived next run is at or before now. This happens when:
+		// - the machine clock was wrong and got synced via ntp, or the host
+		//   slept and woke later (next in the past), or
+		// - a clock jump landed the previous scheduled anchor at/before the
+		//   current rescheduling instant (next equal to now).
+		//
+		// Walking forward off the stale anchor via repeated j.next() can loop
+		// back onto the current instant for interval schedules, so instead
+		// re-anchor the calculation at now and compute the next run from
+		// there, guaranteeing a strictly future firing time and a single
+		// skipped catch-up rather than a replay of every missed tick.
+		recomputed := j.next(now)
+		if recomputed.IsZero() {
+			s.removeJob(id)
 			return
+		}
+		if recomputed.After(now) {
+			next = recomputed
+		} else {
+			// Schedule types whose next(now) still does not advance (e.g. a
+			// calendar slot already passed) fall back to forward-walking.
+			var ok bool
+			next, ok = s.advancePastNowAt(j, next, now)
+			if !ok {
+				s.removeJob(id)
+				return
+			}
 		}
 	}
 
 	if nextScheduledContains(j.nextScheduled, next) {
 		// if the next value is a duplicate of what's already in the nextScheduled slice, for example:
 		// - the job is being rescheduled off the same next run value as before
-		// increment to the next, next value
+		// increment to the next, next value. Re-check against now afterwards,
+		// since advancing off a duplicate can land back on the current instant
+		// after a clock jump.
 		var ok bool
 		next, ok = s.advanceNextPastDuplicates(j, next)
 		if !ok {
-			s.selectRemoveJob(id)
+			s.removeJob(id)
 			return
+		}
+		if !next.After(now) {
+			next, ok = s.advancePastNowAt(j, next, now)
+			if !ok {
+				s.removeJob(id)
+				return
+			}
 		}
 	}
 
@@ -583,7 +663,7 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 		// singleton or limit mode queue, or be executing right now. Removing
 		// the job here would cancel it, so remove it once the stop time is
 		// reached instead.
-		s.removeJobAtStopTime(j)
+		s.removeJobAtStopTime(j, now)
 		return
 	}
 
@@ -594,7 +674,7 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 	}
 
 	j.nextScheduled = insertNextScheduled(j.nextScheduled, next)
-	j.timer = s.exec.clock.AfterFunc(next.Sub(s.now()), func() {
+	j.timer = s.armJobTimer(next, now, func() {
 		// set the actual timer on the job here and listen for
 		// shut down events so that the job doesn't attempt to
 		// run if the scheduler has been shutdown.
@@ -607,16 +687,17 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 		}:
 		}
 	})
-	// update the job with its new next and last run times and timer.
-	s.jobs[id] = j
+	// commit the recomputed scheduling state through the single entry.
+	s.storeJob(j)
 }
 
 // removeJobAtStopTime removes the job when its stop time is reached, or
-// right away if the stop time has already passed.
-func (s *scheduler) removeJobAtStopTime(j internalJob) {
-	delay := j.stopTime.Sub(s.now())
+// right away if the stop time has already passed. now is the caller's
+// time snapshot, shared with the rest of the scheduling event.
+func (s *scheduler) removeJobAtStopTime(j internalJob, now time.Time) {
+	delay := j.stopTime.Sub(now)
 	if delay <= 0 {
-		s.selectRemoveJob(j.id)
+		s.removeJob(j.id)
 		return
 	}
 
@@ -630,7 +711,7 @@ func (s *scheduler) removeJobAtStopTime(j internalJob) {
 		case s.removeJobCh <- id:
 		}
 	})
-	s.jobs[id] = j
+	s.storeJob(j)
 }
 
 func (s *scheduler) updateNextScheduled(id uuid.UUID) {
@@ -639,7 +720,7 @@ func (s *scheduler) updateNextScheduled(id uuid.UUID) {
 		return
 	}
 	j.pruneStaleScheduled(s.now())
-	s.jobs[id] = j
+	s.storeJob(j)
 }
 
 // selectExecJobsOutCompleted handles the executor's post-run
@@ -653,15 +734,20 @@ func (s *scheduler) selectExecJobsOutCompleted(completed jobOutCompleted) {
 		return
 	}
 
+	// One snapshot for the whole completion event, so pruning and the
+	// lastRun timestamp cannot straddle a clock jump and disagree about
+	// which instant is "now".
+	now := s.now()
+
 	// if the job has nextScheduled time in the past,
 	// we need to remove any that are in the past or at the current time (just executed).
-	j.pruneStaleScheduled(s.now())
+	j.pruneStaleScheduled(now)
 
 	// Skipped runs (for example, when BeforeJobRunsSkipIfBeforeFuncErrors
 	// returns an error) don't consume a WithLimitedRuns slot and don't
 	// update lastRun — the task function never executed.
 	if completed.skipped {
-		s.jobs[completed.id] = j
+		s.storeJob(j)
 		return
 	}
 
@@ -675,16 +761,16 @@ func (s *scheduler) selectExecJobsOutCompleted(completed jobOutCompleted) {
 		j.limitRunsTo.runCount = j.limitRunsTo.runCount + 1
 		if j.limitRunsTo.runCount >= j.limitRunsTo.limit {
 			if j.intervalFromCompletion {
-				s.selectRemoveJob(completed.id)
+				s.removeJob(completed.id)
 			} else {
-				s.jobs[completed.id] = j
+				s.storeJob(j)
 			}
 			return
 		}
 	}
 
-	j.lastRun = s.now()
-	s.jobs[completed.id] = j
+	j.lastRun = now
+	s.storeJob(j)
 }
 
 // selectJobTimingUpdate applies a start/stop-time change to an
@@ -701,20 +787,21 @@ func (s *scheduler) selectJobTimingUpdate(update jobTimingUpdate) {
 	if !update.completedAt.IsZero() {
 		j.lastRunCompletedAt = update.completedAt
 	}
-	s.jobs[update.id] = j
+	s.storeJob(j)
 
 	// If the job has hit its WithLimitedRuns limit and the task function
 	// has finished (completedAt is set), remove the job now. This is done
 	// here rather than in selectExecJobsOutCompleted to avoid canceling
 	// the job's context while the task is still running. See #925.
+	//
+	// This handler already runs on the single scheduler goroutine, so the
+	// removal goes straight through removeJob rather than bouncing back
+	// over removeJobCh via a detached goroutine: repeated completion
+	// updates, cancellation and retries all converge on the same terminal
+	// state here, with no unregistered goroutine left blocking on the
+	// shutdown context.
 	if !update.completedAt.IsZero() && j.limitRunsTo != nil && j.limitRunsTo.runCount >= j.limitRunsTo.limit {
-		go func(id uuid.UUID) {
-			select {
-			case <-s.shutdownCtx.Done():
-				return
-			case s.removeJobCh <- id:
-			}
-		}(update.id)
+		s.removeJob(update.id)
 	}
 }
 
@@ -756,7 +843,7 @@ func (s *scheduler) dispatchJobRun(id uuid.UUID) {
 
 // prepareFirstRun resolves a job's initial run when the scheduler is
 // already running. It computes the first next-run time, applies
-// grace/drift handling (firstRunOrGrace), and then either dispatches an
+// grace/drift handling (firstRunOrGraceAt), and then either dispatches an
 // immediate fire, arms the run timer, or reports that the job should be
 // dropped. On a non-drop result the returned job carries the updated
 // startTime/nextScheduled and must be stored by the caller. Returns
@@ -765,23 +852,27 @@ func (s *scheduler) dispatchJobRun(id uuid.UUID) {
 //
 // This is the single source of truth shared by selectNewJob (adding a job
 // while running) and selectStart (starting the scheduler); the callers
-// differ only in their store/remove bookkeeping.
+// differ only in their store/remove bookkeeping. A single now snapshot is
+// shared across the whole computation, so a clock jump between the
+// next-run calculation and arming the timer cannot produce contradictory
+// reads or a negative-duration timer.
 func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
+	now := s.now()
 	next := j.startTime
 	if j.startImmediately {
-		next = s.now()
+		next = now
 		s.dispatchJobRun(j.id)
 	} else {
 		if next.IsZero() {
-			next = j.next(s.now())
+			next = j.next(now)
 			if next.IsZero() {
 				return j, true
 			}
 		}
 
-		if next.Before(s.now()) {
+		if next.Before(now) {
 			var action firstRunAction
-			next, action = s.firstRunOrGrace(j, next)
+			next, action = s.firstRunOrGraceAt(j, next, now)
 			switch action {
 			case firstRunDrop:
 				return j, true
@@ -801,7 +892,7 @@ func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
 		}
 
 		id := j.id
-		j.timer = s.exec.clock.AfterFunc(next.Sub(s.now()), func() {
+		j.timer = s.armJobTimer(next, now, func() {
 			s.dispatchJobRun(id)
 		})
 	}
@@ -820,31 +911,27 @@ func (s *scheduler) selectNewJob(in newJobIn) {
 		updated, drop := s.prepareFirstRun(j)
 		j = updated
 		if drop {
-			// Store before removing so selectRemoveJob can find the
+			// Store before removing so removeJob can find the
 			// brand-new job to cancel its context and notify monitors.
-			s.jobs[j.id] = j
+			s.storeJob(j)
 			in.cancel()
-			s.selectRemoveJob(j.id)
+			s.removeJob(j.id)
 			return
 		}
 	}
 
-	s.jobs[j.id] = j
+	s.storeJob(j)
 	in.cancel()
 }
 
 // selectRemoveJobsByTags deletes every job whose tag set intersects
-// tags. Cancels each removed job's running context.
+// tags. Each removal converges on removeJob so the monitor notification,
+// timer stop and context cancellation happen in one terminal transition.
 func (s *scheduler) selectRemoveJobsByTags(tags []string) {
 	for _, j := range s.jobs {
 		for _, tag := range tags {
 			if slices.Contains(j.tags, tag) {
-				if s.schedulerMonitor != nil {
-					out := s.jobFromInternalJob(j)
-					s.notifyJobUnregistered(out)
-				}
-				j.stop()
-				delete(s.jobs, j.id)
+				s.removeJob(j.id)
 				break
 			}
 		}
@@ -861,10 +948,10 @@ func (s *scheduler) selectStart() {
 		j.nextScheduled = nil
 		updated, drop := s.prepareFirstRun(j)
 		if drop {
-			s.selectRemoveJob(id)
+			s.removeJob(id)
 			continue
 		}
-		s.jobs[id] = updated
+		s.storeJob(updated)
 	}
 	select {
 	case <-s.shutdownCtx.Done():
