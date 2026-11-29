@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jonboulle/clockwork"
@@ -40,8 +41,16 @@ type executor struct {
 	stopOnce *sync.Once
 	// the timeout value when stopping
 	stopTimeout time.Duration
-	// used to signal that the executor has completed shutdown
+	// used to signal that the executor has completed shutdown. The channel
+	// is replaced with a fresh buffered channel on every call to start, so a
+	// result from an older generation can never block or overwrite the result
+	// of the current generation.
 	done chan error
+	// epoch is the Start generation this executor is currently serving. It is
+	// set by the scheduler before start() runs. A jobIn whose epoch does not
+	// match belongs to a stopped generation (for example a timer that fired
+	// while the scheduler was stopped) and is discarded.
+	epoch uint64
 
 	// runners for any singleton type jobs
 	// map[uuid.UUID]singletonRunner
@@ -82,6 +91,22 @@ type jobOutCompleted struct {
 type jobIn struct {
 	id            uuid.UUID
 	shouldSendOut bool
+	// epoch is the scheduler Start generation that dispatched this job.
+	// The executor drops it when the value no longer matches its active
+	// epoch, i.e. the result arrived after a StopJobs and is now stale.
+	epoch uint64
+}
+
+// dropStaleJobIn reports whether j belongs to a stopped generation and must
+// be ignored rather than launched. Debug-level only: stale arrivals are
+// expected during stop/start churn.
+func (e *executor) dropStaleJobIn(j jobIn) bool {
+	if j.epoch == e.epoch {
+		return false
+	}
+	e.logger.Debug("gocron: dropping job from stopped scheduler epoch",
+		"job", j.id, "jobEpoch", j.epoch, "currentEpoch", e.epoch)
+	return true
 }
 
 type singletonRunner struct {
@@ -90,7 +115,11 @@ type singletonRunner struct {
 }
 
 type limitModeConfig struct {
-	started           bool
+	// started guards the one-time spin-up of the limit runners per
+	// generation. It is read and written by the executor goroutine and reset
+	// from the stop goroutine, which can overlap across a fast Stop/Start, so
+	// it must be atomic rather than a plain bool.
+	started           atomic.Bool
 	mode              LimitMode
 	limit             uint
 	rescheduleLimiter chan struct{}
@@ -103,15 +132,44 @@ type limitModeConfig struct {
 	singletonJobsMu sync.Mutex
 }
 
+// drainQueuedWork empties the shared limit-mode queue of entries left behind
+// by a stopped generation. It is non-blocking and runs on the executor
+// goroutine at the start of a generation, before any worker is started, so a
+// queued tick can never execute after a restart. Singleton queues are owned
+// per job and recreated per generation via singletonRunners, so they need no
+// draining here.
+func (e *executor) drainQueuedWork() {
+	if e.limitMode == nil {
+		return
+	}
+	for {
+		select {
+		case <-e.limitMode.in:
+		default:
+			return
+		}
+	}
+}
+
 func (e *executor) start() {
 	e.logger.Debug("gocron: executor started")
-
 	// creating the executor's context here as the executor
 	// is the only goroutine that should access this context
 	// any other uses within the executor should create a context
 	// using the executor context as parent.
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	e.stopOnce = &sync.Once{}
+	// A fresh done channel per generation guarantees this generation's stop
+	// always has room to publish its result and a result from a previous
+	// generation can never be observed here.
+	e.done = make(chan error, 1)
+
+	// Discard anything a stopped generation left buffered in its queues. This
+	// runs on the executor goroutine before any runner is started, so it cannot
+	// deadlock with the scheduler and no stale-epoch entry can survive into
+	// the new generation. Entries still being delivered are dropped separately
+	// by the epoch checks at the receive sites.
+	e.drainQueuedWork()
 
 	// standardJobsWg tracks the standard (non-singleton, non-limit-mode) jobs in flight.
 	standardJobsWg := &waitGroupWithMutex{}
@@ -139,14 +197,20 @@ func (e *executor) start() {
 				return
 			default:
 			}
+			// A timer or RunNow from a previous generation may reach jobsIn
+			// after a StopJobs/Start cycle (its delivery goroutine was blocked
+			// on the send while the old executor was stopped). Drop it before
+			// it can launch work against the new generation.
+			if e.dropStaleJobIn(jIn) {
+				continue
+			}
 			// this context is used to handle cancellation of the executor
 			// on requests for a job to the scheduler via requestJobCtx
 			ctx, cancel := context.WithCancel(e.ctx)
 
-			if e.limitMode != nil && !e.limitMode.started {
+			if e.limitMode != nil && e.limitMode.started.CompareAndSwap(false, true) {
 				// check if we are already running the limit mode runners
 				// if not, spin up the required number i.e. limit!
-				e.limitMode.started = true
 				for i := e.limitMode.limit; i > 0; i-- {
 					limitModeJobsWg.Add(1)
 					go e.limitModeRunner("limitMode-"+strconv.Itoa(int(i)), e.limitMode.in, limitModeJobsWg, e.limitMode.mode, e.limitMode.rescheduleLimiter)
@@ -198,7 +262,16 @@ func (e *executor) start() {
 						if j := requestJobCtx(ctx, jIn.id, e.jobOutRequest); j == nil || !j.intervalFromCompletion {
 							e.sendOutForRescheduling(&jIn)
 						}
-						e.limitMode.in <- jIn
+						// The send must be cancellable. On stop e.ctx is canceled
+						// while a runner may be stuck in a long task; a plain send
+						// would leave this goroutine blocked on the full queue and
+						// leak it across the stop. Bailing on ctx lets the stopped
+						// generation wind down without a goroutine leak.
+						select {
+						case e.limitMode.in <- jIn:
+						case <-e.ctx.Done():
+							return
+						}
 					}
 				} else {
 					// no limit mode, so we're either running a regular job or
@@ -330,6 +403,18 @@ func (e *executor) limitModeRunner(name string, in chan jobIn, wg *waitGroupWith
 			default:
 			}
 
+			// Entries queued before a StopJobs carry a stale epoch and must
+			// not run after a restart. (drainQueuedWork normally removes these
+			// before the generation starts; this covers entries delivered
+			// concurrently.) In reschedule mode the limiter slot the entry
+			// holds is released so it is not leaked for the generation.
+			if e.dropStaleJobIn(jIn) {
+				if limitMode == LimitModeReschedule {
+					<-rescheduleLimiter
+				}
+				continue
+			}
+
 			ctx, cancel := context.WithCancel(e.ctx)
 			j := requestJobCtx(ctx, jIn.id, e.jobOutRequest)
 			cancel()
@@ -400,6 +485,16 @@ func (e *executor) singletonModeRunner(name string, in chan jobIn, wg *waitGroup
 				wg.Done()
 				return
 			default:
+			}
+
+			// Drop entries left over from a stopped Start generation so a
+			// queued tick can never run after a restart. In reschedule mode
+			// the runner's single limiter slot must be released.
+			if e.dropStaleJobIn(jIn) {
+				if limitMode == LimitModeReschedule {
+					<-rescheduleLimiter
+				}
+				continue
 			}
 
 			ctx, cancel := context.WithCancel(e.ctx)
@@ -691,7 +786,7 @@ func (e *executor) stop(standardJobsWg, singletonJobsWg, limitModeJobsWg *waitGr
 		waiterCancel()
 
 		if e.limitMode != nil {
-			e.limitMode.started = false
+			e.limitMode.started.Store(false)
 		}
 	})
 }

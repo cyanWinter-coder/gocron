@@ -111,6 +111,29 @@ type Scheduler interface {
 // -----------------------------------------------
 // -----------------------------------------------
 
+// schedulerState is the lifecycle phase of the scheduler. The field is owned
+// exclusively by the scheduler's main goroutine (the one started in
+// NewScheduler); all reads and writes happen there, so the field itself needs
+// no synchronization. Binding lifecycle decisions and SchedulerMonitor
+// notifications to this single state machine prevents the scheduler and its
+// monitor from diverging across repeated Start/StopJobs calls.
+type schedulerState uint8
+
+const (
+	// schedulerStateNew is the phase between NewScheduler and the first
+	// successful Start.
+	schedulerStateNew schedulerState = iota
+	// schedulerStateRunning means an executor generation is active and timers
+	// may dispatch jobs.
+	schedulerStateRunning
+	// schedulerStateStopped means StopJobs completed; a later Start may move
+	// back to schedulerStateRunning under a fresh epoch.
+	schedulerStateStopped
+	// schedulerStateShutdown is terminal: neither Start nor StopJobs are
+	// accepted anymore.
+	schedulerStateShutdown
+)
+
 type scheduler struct {
 	// context used for shutting down
 	shutdownCtx context.Context
@@ -122,8 +145,26 @@ type scheduler struct {
 	jobs map[uuid.UUID]internalJob
 	// the location used by the scheduler for scheduling when relevant
 	location *time.Location
-	// whether the scheduler has been started or not
-	started atomic.Bool
+	// lifecycle phase, owned by the scheduler main goroutine
+	state schedulerState
+	// generationActive mirrors state == schedulerStateRunning for callers on
+	// other goroutines. Written only by the scheduler goroutine; read
+	// concurrently from the Start caller path, which cannot safely touch the
+	// goroutine-owned state field. It flips back to false while a stop is in
+	// progress.
+	generationActive atomic.Bool
+	// generationEverStarted is set true by the scheduler goroutine on the first
+	// running transition and never reset. Shutdown reads it to decide whether a
+	// generation (possibly one still winding down after a canceled StopJobs)
+	// has a terminal result worth waiting for. A scheduler that was never
+	// started parks without writing shutdownErrCh, so Shutdown must not wait.
+	generationEverStarted atomic.Bool
+	// epoch identifies the current Start generation. Incremented by the
+	// scheduler goroutine on every Start and snapshotted into the executor and
+	// every dispatched jobIn. Work carrying a stale epoch is discarded, so a
+	// timer that fired while stopped can never launch against a later
+	// executor generation.
+	epoch uint64
 	// globally applied JobOption's set on all jobs added to the scheduler
 	// note: individually set JobOption's take precedence.
 	globalJobOptions []JobOption
@@ -138,6 +179,11 @@ type scheduler struct {
 	stopCh chan chan error
 	// used to report that the scheduler has shut down
 	shutdownErrCh chan error
+	// closed once when the scheduler goroutine exits (terminal shutdown).
+	// Start selects on it so a Start whose confirmation can never arrive
+	// because Shutdown won the race still returns instead of blocking
+	// forever. It is closed at most once.
+	schedulerDoneCh chan struct{}
 	// used to send all the jobs out when a request is made by the client
 	allJobsOutRequest chan allJobsOutRequest
 	// used to send a jobs out when a request is made by the client
@@ -195,7 +241,6 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 		jobUpdateNextRuns:      make(chan uuid.UUID),
 		jobsOutCompleted:       make(chan jobOutCompleted),
 		jobOutRequest:          make(chan *jobOutRequest, defaultJobOutRequestBuffer),
-		done:                   make(chan error, 1),
 		jobTimingUpdateCh:      make(chan jobTimingUpdate, defaultJobTimingBuffer),
 	}
 
@@ -204,6 +249,7 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 		shutdownCancel: cancel,
 		jobs:           make(map[uuid.UUID]internalJob),
 		location:       time.Local,
+		state:          schedulerStateNew,
 		logger:         &noOpLogger{},
 
 		newJobCh:           make(chan newJobIn),
@@ -213,6 +259,7 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 		startedCh:          make(chan struct{}),
 		stopCh:             make(chan chan error),
 		shutdownErrCh:      make(chan error, 1),
+		schedulerDoneCh:    make(chan struct{}),
 		jobOutRequestCh:    make(chan *jobOutRequest),
 		runJobRequestCh:    make(chan runJobRequest),
 		allJobsOutRequest:  make(chan allJobsOutRequest),
@@ -266,10 +313,11 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 				s.selectStart()
 
 			case result := <-s.stopCh:
-				s.stopScheduler(result)
+				s.stopScheduler(result, false)
 
 			case <-s.shutdownCtx.Done():
-				s.stopScheduler(s.shutdownErrCh)
+				s.stopScheduler(s.shutdownErrCh, true)
+				close(s.schedulerDoneCh)
 				return
 			}
 		}
@@ -290,12 +338,31 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 // are not blocked by requests from the caller for information
 // about jobs.
 
-func (s *scheduler) stopScheduler(result chan<- error) {
+// stopScheduler is the single stop path shared by StopJobs and Shutdown. It
+// runs on the scheduler goroutine and is the only place that performs the
+// running -> stopped/shutdown transition, keeping the lifecycle state machine
+// and SchedulerMonitor notifications in lockstep.
+func (s *scheduler) stopScheduler(result chan<- error, shutdown bool) {
 	s.logger.Debug("gocron: stopping scheduler")
 
-	if s.started.Load() {
-		s.exec.stopCh <- struct{}{}
+	// Idempotent: repeated StopJobs (or a StopJobs after Shutdown) must not
+	// re-run teardown. Every caller still gets a result, but readable job state
+	// is left untouched and no second monitor event is emitted.
+	if s.state != schedulerStateRunning {
+		s.logger.Debug("gocron: stop ignored in current state")
+		result <- nil
+		return
 	}
+	s.state = schedulerStateStopped
+	s.generationActive.Store(false)
+
+	// Signal the executor first. Its stop cancels the executor context, which
+	// unblocks runners parked in requestJobCtx and makes the cancellable
+	// limit-mode queue send bail out, so the executor can wind down instead of
+	// deadlocking against this (single) scheduler goroutine. Pending work that
+	// is queued or mid-delivery is abandoned here and, as defense in depth,
+	// rejected by epoch checks / drained when the next generation starts.
+	s.exec.stopCh <- struct{}{}
 
 	for _, j := range s.jobs {
 		j.stop()
@@ -304,18 +371,20 @@ func (s *scheduler) stopScheduler(result chan<- error) {
 		<-j.ctx.Done()
 	}
 	var err error
-	if s.started.Load() {
-		// Use the executor's clock so fake clocks in tests behave
-		// consistently with the rest of the shutdown path (executor.stop
-		// already times out on e.clock).
-		t := s.exec.clock.NewTimer(s.exec.stopTimeout + 1*time.Second)
-		select {
-		case err = <-s.exec.done:
-			t.Stop()
-		case <-t.Chan():
-			err = ErrStopExecutorTimedOut
-		}
+	// Use the executor's clock so fake clocks in tests behave
+	// consistently with the rest of the shutdown path (executor.stop
+	// already times out on e.clock).
+	t := s.exec.clock.NewTimer(s.exec.stopTimeout + 1*time.Second)
+	select {
+	case err = <-s.exec.done:
+		t.Stop()
+	case <-t.Chan():
+		err = ErrStopExecutorTimedOut
 	}
+	// Refresh each job's per-run context so a later Start can run it again.
+	// Only the context is swapped; the jobs map and all scheduling metadata
+	// are preserved, so state already readable via Jobs()/Job accessors stays
+	// valid and the blast radius of the stop stays confined to pending work.
 	for id, j := range s.jobs {
 		oldCtx := j.ctx
 		if j.parentCtx == nil {
@@ -332,10 +401,15 @@ func (s *scheduler) stopScheduler(result chan<- error) {
 	}
 
 	result <- err
-	s.started.Store(false)
 	s.logger.Debug("gocron: scheduler stopped")
 
-	// Notify monitor that scheduler has stopped
+	if shutdown {
+		s.state = schedulerStateShutdown
+	}
+
+	// Notify the monitor from the same goroutine and at the same point as the
+	// actual state transition, so a monitor can never observe a state the
+	// scheduler is not actually in.
 	s.notifySchedulerStopped()
 }
 
@@ -374,7 +448,7 @@ func (s *scheduler) selectRunJobRequest(run runJobRequest) {
 		}
 		return
 	}
-	if !s.started.Load() {
+	if s.state != schedulerStateRunning {
 		// the executor is not running, so nothing would receive from
 		// jobsIn and this goroutine would block until shutdown.
 		select {
@@ -392,6 +466,7 @@ func (s *scheduler) selectRunJobRequest(run runJobRequest) {
 	case s.exec.jobsIn <- jobIn{
 		id:            j.id,
 		shouldSendOut: false,
+		epoch:         s.epoch,
 	}:
 		select {
 		case run.outChan <- nil:
@@ -594,16 +669,21 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 	}
 
 	j.nextScheduled = insertNextScheduled(j.nextScheduled, next)
+	// Snapshot the epoch while arming. If the timer fires after a StopJobs,
+	// the delivery carries the dead generation's epoch and is dropped by the
+	// executor of the next Start rather than launching a stale job.
+	dispatchEpoch := s.epoch
+	jobID := j.id
 	j.timer = s.exec.clock.AfterFunc(next.Sub(s.now()), func() {
-		// set the actual timer on the job here and listen for
-		// shut down events so that the job doesn't attempt to
+		// listen for shut down events so that the job doesn't attempt to
 		// run if the scheduler has been shutdown.
 		select {
 		case <-s.shutdownCtx.Done():
 			return
 		case s.exec.jobsIn <- jobIn{
-			id:            j.id,
+			id:            jobID,
 			shouldSendOut: true,
+			epoch:         dispatchEpoch,
 		}:
 		}
 	})
@@ -743,13 +823,15 @@ func (s *scheduler) selectJobOutRequest(out *jobOutRequest) {
 
 // dispatchJobRun sends an immediate run request for id to the executor,
 // respecting scheduler shutdown. Used for both start-immediately jobs and
-// grace-triggered fires.
+// grace-triggered fires. The job is stamped with the active epoch so the
+// executor rejects it if the generation is stopped before delivery.
 func (s *scheduler) dispatchJobRun(id uuid.UUID) {
 	select {
 	case <-s.shutdownCtx.Done():
 	case s.exec.jobsIn <- jobIn{
 		id:            id,
 		shouldSendOut: true,
+		epoch:         s.epoch,
 	}:
 	}
 }
@@ -800,9 +882,16 @@ func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
 			return j, true
 		}
 
-		id := j.id
+		dispatchEpoch := s.epoch
 		j.timer = s.exec.clock.AfterFunc(next.Sub(s.now()), func() {
-			s.dispatchJobRun(id)
+			select {
+			case <-s.shutdownCtx.Done():
+			case s.exec.jobsIn <- jobIn{
+				id:            j.id,
+				shouldSendOut: true,
+				epoch:         dispatchEpoch,
+			}:
+			}
 		})
 	}
 	j.startTime = next
@@ -816,7 +905,7 @@ func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
 // completion via in.cancel() so NewJob can return.
 func (s *scheduler) selectNewJob(in newJobIn) {
 	j := in.job
-	if s.started.Load() {
+	if s.state == schedulerStateRunning {
 		updated, drop := s.prepareFirstRun(j)
 		j = updated
 		if drop {
@@ -852,10 +941,25 @@ func (s *scheduler) selectRemoveJobsByTags(tags []string) {
 }
 
 func (s *scheduler) selectStart() {
+	// Idempotent: a Start while already running is ignored, and a Start after
+	// shutdown can never run. Only the new -> running and stopped -> running
+	// transitions arm a fresh executor generation.
+	if s.state == schedulerStateRunning || s.state == schedulerStateShutdown {
+		s.logger.Debug("gocron: start ignored in current state")
+		return
+	}
 	s.logger.Debug("gocron: scheduler starting")
+
+	// A new epoch invalidates every timer and queue entry produced by an
+	// earlier generation; publish it to the executor before it starts so the
+	// first select already rejects stale arrivals.
+	s.epoch++
+	s.exec.epoch = s.epoch
 	go s.exec.start()
 
-	s.started.Store(true)
+	s.state = schedulerStateRunning
+	s.generationActive.Store(true)
+	s.generationEverStarted.Store(true)
 	for id, j := range s.jobs {
 		// runs scheduled before a StopJobs no longer apply
 		j.nextScheduled = nil
@@ -871,6 +975,11 @@ func (s *scheduler) selectStart() {
 	case s.startedCh <- struct{}{}:
 		s.logger.Info("gocron: scheduler started")
 	}
+
+	// The monitor is notified from the single goroutine that actually made
+	// the running decision, so lifecycle state and monitor events can never
+	// diverge.
+	s.notifySchedulerStarted()
 }
 
 // -----------------------------------------------
@@ -1138,8 +1247,18 @@ func (s *scheduler) RemoveJob(id uuid.UUID) error {
 }
 
 func (s *scheduler) Start() {
-	if s.started.Load() {
-		s.logger.Warn("gocron: scheduler already started")
+	// Fast-path idempotency. The atomic view is safe to read from any
+	// goroutine: a Start while a generation is already active returns without
+	// queuing a request the scheduler goroutine would have to ignore, and a
+	// Start after shutdown returns outright. A racing Stop/Start is resolved
+	// authoritatively inside selectStart via the goroutine-owned state field,
+	// so two generations can never be armed at once.
+	if s.generationActive.Load() {
+		s.logger.Debug("gocron: scheduler already started")
+		return
+	}
+	if s.state == schedulerStateShutdown {
+		s.logger.Debug("gocron: start ignored after shutdown")
 		return
 	}
 
@@ -1147,14 +1266,22 @@ func (s *scheduler) Start() {
 	case <-s.shutdownCtx.Done():
 		// Scheduler already shut down, don't notify
 		return
+	case <-s.schedulerDoneCh:
+		// The scheduler goroutine exited while this Start was waiting to
+		// hand over its request (Shutdown won the race), so no confirmation
+		// will ever be produced.
+		return
 	case s.startCh <- struct{}{}:
 		select {
 		case <-s.startedCh:
-			// Scheduler has started
-			s.notifySchedulerStarted()
+			// Scheduler has started. The SchedulerStarted monitor event is
+			// emitted by the scheduler goroutine at the actual transition, so
+			// nothing is notified from this caller-side path.
 		case <-s.shutdownCtx.Done():
 			// Scheduler was shut down while starting, return instead
 			// of waiting for a start confirmation that will never come
+		case <-s.schedulerDoneCh:
+			// Scheduler goroutine exited during the start confirmation.
 		}
 	}
 }
@@ -1202,8 +1329,23 @@ func (s *scheduler) Shutdown() error {
 func (s *scheduler) ShutdownWithContext(ctx context.Context) error {
 	s.logger.Debug("scheduler shutting down")
 
+	// shutdownCancel is synchronous, so after this call shutdownCtx is
+	// provably done regardless of how far the scheduler goroutine has
+	// progressed. Guarding on shutdownCtx.Err() (instead of the
+	// goroutine-owned state field) keeps this caller-side path race-free and
+	// makes a second Shutdown a cheap, idempotent no-op.
+	if s.shutdownCtx.Err() != nil {
+		return nil
+	}
 	s.shutdownCancel()
-	if !s.started.Load() {
+
+	// If no generation ever ran, the scheduler goroutine observes
+	// shutdownCtx and parks without writing shutdownErrCh, so waiting on the
+	// channel would block forever. If a generation did run — even one still
+	// winding down after a canceled StopJobs — its stop publishes a terminal
+	// result we must wait for. The atomic view is safe to read here; the
+	// authoritative transition is still made on the scheduler goroutine.
+	if !s.generationEverStarted.Load() {
 		return nil
 	}
 
